@@ -1,0 +1,35 @@
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_VERSION: 0.0.19
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION/tools/install/install.sh
+          sh install.sh
+          rm install.sh
+          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: blood check
+      - run: blood test
+      - run: blood build cinema.main -o cinema
+      - name: Record, replay and compare with Chrome
+        run: |
+          ./cinema capture examples/tracker/index.html --steps examples/tracker/offline.steps --reference -o examples/tracker/offline.take
+          ./cinema check examples/tracker/offline.take --max 0.5
+          ./cinema render examples/tracker/offline.film -o demo.mp4

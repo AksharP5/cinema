@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#059669"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">C</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <path d="M32 27 59 42 32 57 5 42Z" fill="#5a6172"/>
+  <path d="M32 17 59 32 32 47 5 32Z" fill="#a3aaba"/>
+  <path d="M32 7 59 22 32 37 5 22Z" fill="#ff6b3d"/>
 </svg>
