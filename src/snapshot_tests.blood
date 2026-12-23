@@ -59,6 +59,17 @@ test "private text never reaches the take, wherever the mark is" {
     assert naming.hid
 }
 
+test "a password stays private when the page shows it" {
+    let take = Take { width: 100, height: 100 }
+    let naming = Naming {}
+    let shown = Field { tag: "INPUT", w: 50.0, h: 20.0, lines: [TextLine { text: "hunter2", x: 0.0, y: 0.0, w: 40.0, h: 16.0 }] }
+    let _ = read_scene(laid_out([(-1, "HTML", "", "", 1), (0, "INPUT", "id=key type=password", "", 2)]), Form { fields: [Field { tag: "INPUT", w: 50.0, h: 20.0 }] }, Map.new(), false, mut naming, mut take)
+    let after = read_scene(laid_out([(-1, "HTML", "", "", 1), (0, "INPUT", "id=key type=text", "", 2), (0, "INPUT", "id=name type=text", "", 3)]), Form { fields: [shown.clone()] }, Map.new(), false, mut naming, mut take)
+    for l in after.layers { assert l.lines.is_empty() }
+    let other = read_scene(laid_out([(-1, "HTML", "", "", 1), (0, "INPUT", "id=name type=text", "", 3)]), Form { fields: [shown] }, Map.new(), false, mut naming, mut take)
+    assert other.find("name/text") is .Some(_)
+}
+
 test "a control or canvas inside something private is not pictured" {
     let take = Take { width: 100, height: 100 }
     let naming = Naming {}

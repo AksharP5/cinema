@@ -76,7 +76,7 @@ pub const PARTS: str = "() => new Promise(done => requestAnimationFrame(() => {
     const out = { tag: e.localName.toUpperCase(), x: r.x + dx, y: r.y + dy, w: r.width, h: r.height, lines: [], color: c.color, fade: 1, caret: -1, pick: [], native: '', hot: e.matches(':active') ? 2 : +e.matches(':hover'), shot: '', key: 0 }
     if (!r.width || kind === 'hidden' || e.localName === 'button' || e.closest('[data-private]')) return out
     if (kind === 'canvas' || kind === 'video') return snapshot(e, out), out
-    if (kind === 'password' || /^cc-|password|one-time-code/.test(e.getAttribute('autocomplete') || '')) return out
+    if (kind === 'password' || /\\bcc-|password|one-time-code/.test(e.getAttribute('autocomplete') || '')) return out
     const own = c.appearance !== 'none'
     if (kind === 'progress' || kind === 'meter' || drawn.includes(kind)) return out.native = own || kind === 'file' ? 'all' : '', out
     if (kind === 'select' && (e.multiple || e.size > 1)) {

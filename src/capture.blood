@@ -563,7 +563,7 @@ priv fn record(address: str, steps: [Step], dir: str, options: CaptureOptions, s
     }
     r.take.dir = dir.clone()
     r.cast_sorts()?
-    if r.reference && r.naming.hid { r.naming.gap(mut r.take, "text marked `data-private` is left out, but the reference pictures show it") }
+    if r.reference && r.naming.hid { r.naming.gap(mut r.take, "what is private is left out, but the reference pictures show it") }
     write_file("$dir/take.json", std.bytes.Bytes.into_vec(r.take.encode()))?
     std.mem.replace(mut r.take, Take { width: 0, height: 0 })
 }

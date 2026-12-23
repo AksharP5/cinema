@@ -159,8 +159,10 @@ pub struct Naming {
     pub sitters: Vec<Sitter> = []
     pub fonts: Vec<FontUse> = []
     pub images: Vec<ImageUse> = []
-    /// Whether any text was left out for being private.
+    /// Whether anything was left out for being private.
     pub hid: bool = false
+    /// Fields that have held a secret. A "show password" button does not make it less of one.
+    priv secrets: Set<u64> = Set.new()
 }
 
 priv struct Reader {
@@ -201,15 +203,24 @@ priv fn Reader.style(r: Reader, item: u64, property: u64) -> view str from { r }
     r.string(list[property])
 }
 
-/// Text a take must never hold: passwords, card numbers, one-time codes, and whatever the page
-/// marks with `data-private`.
-priv fn Reader.is_private(r: Reader, node: u64) -> bool {
+/// Whether a field asks for something a take must never hold: a password, card number or one-time
+/// code.
+priv fn Reader.asks_secret(r: Reader, node: u64) -> bool {
+    if r.attribute(node, "type") == "password" { return true }
+    let asked = r.attribute(node, "autocomplete").to_owned()
+    for fills in asked.split(" ") {
+        if fills.starts_with("cc-") || fills.ends_with("password") || fills == "one-time-code" { return true }
+    }
+    false
+}
+
+/// Whether a node is a field that has asked for a secret, or in a part the page marks with
+/// `data-private`.
+priv fn Reader.is_private(r: Reader, node: u64, secrets: Set<u64>) -> bool {
     let at = node.to_i64()
     while at >= 0 {
         let n = at.to_u64()
-        if r.has(n, "data-private") || r.attribute(n, "type") == "password" { return true }
-        let fills = r.attribute(n, "autocomplete")
-        if fills.starts_with("cc-") || fills.contains("password") || fills == "one-time-code" { return true }
+        if secrets.contains(r.page.nodes.backend_node_id[n]) || r.has(n, "data-private") { return true }
         at = r.page.nodes.parent_index[n]
     }
     false
@@ -582,6 +593,9 @@ priv fn read_page(mut report: Snapshot, which: u64, place: Place, form: Form, tu
     let body_fill: Vec<Rule> = []
     let body_print = ""
     let top = which == 0
+    for node in 0..r.page.nodes.node_name.len() {
+        if r.string(r.page.nodes.node_name[node]) == "INPUT" && r.asks_secret(node) { let _ = n.secrets.insert(r.page.nodes.backend_node_id[node]) }
+    }
     for item in 0..items {
         let node = r.page.layout.node_index[item]
         let tag = r.string(r.page.nodes.node_name[node]).to_owned()
@@ -639,7 +653,7 @@ priv fn read_page(mut report: Snapshot, which: u64, place: Place, form: Form, tu
         if made { layer.id = "$id/text" }
         let is_text = made || tag == "#text"
         let hidden = r.style(item, VISIBILITY) != "visible"
-        let secret = place.secret || r.is_private(node)
+        let secret = place.secret || r.is_private(node, n.secrets)
         let rules: Vec<Rule> = []
         let own = Style {}
         let from = if is_text { 0u64 } else { WORDS }
@@ -648,6 +662,8 @@ priv fn read_page(mut report: Snapshot, which: u64, place: Place, form: Form, tu
             let v = r.style(item, k).to_owned()
             if v.is_empty() || v == PROPERTIES[k].1 { continue }
             own.set(PROPERTIES[k].0, v)
+            // A picture is kept as one, not by its address, which may hold all of it.
+            if v.contains("url(") && PROPERTIES[k].0 == "background-image" { continue }
             rules.push(Rule { p: PROPERTIES[k].0.clone(), v })
         }
         // Colors and widths of things that are not there.
@@ -716,12 +732,14 @@ priv fn read_page(mut report: Snapshot, which: u64, place: Place, form: Form, tu
             }
             if tag == "svg" {
                 skip_until = .Some(node)
-                if r.vector(node, of_node) is .Some(markup) { layer.svg = markup } else { sits = true }
+                if secret { n.hid = true } else if r.vector(node, of_node) is .Some(markup) { layer.svg = markup } else { sits = true }
                 rules.push(Rule { p: "color", v: r.style(item, COLOR).to_owned() })
             }
             if sits {
                 n.sitters.push(Sitter { node: key, w: size.0, h: size.1, face: "" })
                 layer.print = "?${n.sitters.len() - 1}"
+            } else if secret && tag != "INPUT" && r.style(item, FILL_IMAGE).contains("url(") {
+                n.hid = true
             } else if layer.print.is_empty() && r.needs_print(item, own, !(item + 1 < items && r.inside(r.page.layout.node_index[item + 1], node))) {
                 let mask = r.style(item, MASK_IMAGE)
                 layer.print = n.print(r.surface(item, size.0, size.1, own.mask is .None && !mask.is_empty() && mask != "none"), size.0, size.1)
@@ -742,7 +760,7 @@ priv fn read_page(mut report: Snapshot, which: u64, place: Place, form: Form, tu
                 if v != "0px" && v != "fill" && v != "50% 50%" && !v.is_empty() { rules.push(Rule { p: EXTRA[CONTENT - TRANSFORM + k].clone(), v }) }
             }
         }
-        if tag == "IMG" && r.rare(r.page.nodes.source, node) is .Some(found) {
+        if tag == "IMG" && secret { n.hid = true } else if tag == "IMG" && r.rare(r.page.nodes.source, node) is .Some(found) {
             let url = r.string(found).to_owned()
             let at = n.image_ids.lookup(url) ?? n.images.len()
             if at == n.images.len() {
@@ -753,7 +771,7 @@ priv fn read_page(mut report: Snapshot, which: u64, place: Place, form: Form, tu
         }
         if (tag == "CANVAS" || tag == "VIDEO") && !hidden {
             let shot = if field is .Some(at) { form.fields[at].shot.clone() } else { "" }
-            if shot.is_empty() { n.gap(mut take, "the page does not let `$id`'s ${std.text.ascii_lower_str(tag)} be read, so it is left blank") } else if secret { n.hid = true } else { layer.image = shot }
+            if secret { n.hid = true } else if shot.is_empty() { n.gap(mut take, "the page does not let `$id`'s ${std.text.ascii_lower_str(tag)} be read, so it is left blank") } else { layer.image = shot }
         }
         if tag == "IFRAME" && !hidden {
             if r.rare(r.page.nodes.content_document_index, node) is .Some(at) && layer.corners.is_empty() {
