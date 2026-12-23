@@ -1,0 +1,44 @@
+# One recording of the tracker, taken apart and put back together.
+take offline.take
+size 1920x1080
+fps 60
+pad 84
+radius 12
+backdrop #cfd4de
+
+original 1
+caption "The app, as Chromium painted it"
+hold 1400
+original 0 over 1400
+caption "The same moment, redrawn from recorded layers"
+hold 1900
+
+caption "Every layer is still there"
+view yaw -34 pitch 24 roll -2 spread 110 over 1700
+hold 1900
+names on
+hold 1300
+names off
+
+caption "The theme can change after the recording"
+theme light.css over 700
+hold 1700
+
+caption "The app keeps running from any angle"
+view yaw 32 pitch 22 roll 2 spread 105 over 1500
+hold 900
+play found
+hold 300
+
+caption "Even its words can be edited"
+view aim issue/text.2 yaw 18 pitch 24 roll 2 zoom 2.3 spread 60 over 1300
+hold 1100
+text issue/text.2 "Offline first" over 700
+text title "Offline first"
+hold 1400
+
+caption off
+home over 1500
+hold 900
+play end speed 0.9
+hold 1000

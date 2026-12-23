@@ -1,0 +1,10 @@
+# Edit the profile, scroll down and turn the digest on.
+wait 400
+click name
+press End
+type ", Oslo" over 500
+wait 200
+scroll form 420 over 700
+wait 200
+click digest
+wait 400

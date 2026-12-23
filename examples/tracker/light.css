@@ -1,0 +1,12 @@
+:root {
+  --canvas: #ffffff;
+  --panel: #f6f7f9;
+  --raised: #eef0f4;
+  --line: #e1e4ea;
+  --edge: #cfd4dd;
+  --hover: #dfe3ea;
+  --text: #15171c;
+  --soft: #565d6b;
+  --faint: #8a91a0;
+  --accent: #2f6bff;
+}

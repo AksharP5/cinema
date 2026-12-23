@@ -1,0 +1,20 @@
+# Find the offline sync issue, mark it fixed, and go back to the list.
+wait 700
+click search
+type "Offline" over 900
+wait 500
+mark found
+click issue
+wait 900
+mark opened
+click status
+wait 500
+mark menu
+wait 200
+click choose-fixed
+wait 700
+mark fixed
+wait 500
+click back
+wait 1200
+mark end
