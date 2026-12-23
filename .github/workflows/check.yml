@@ -25,6 +25,7 @@ jobs:
           echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
       - name: Install ffmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - run: blood build cinema.main -o cinema

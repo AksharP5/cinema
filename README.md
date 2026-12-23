@@ -29,6 +29,7 @@ You need Linux, [Blood](https://github.com/anomalyco/blood#get-started) 0.0.19, 
 
 ```sh
 git clone https://github.com/AksharP5/cinema && cd cinema
+blood pkg fetch
 blood build cinema.main -o cinema
 
 ./cinema capture examples/tracker/index.html \
