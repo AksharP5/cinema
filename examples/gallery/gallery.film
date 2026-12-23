@@ -1,0 +1,15 @@
+# A page of things browsers draw in odd ways, flat and then apart.
+take gallery.take
+size 1600x1000
+pad 60
+radius 10
+backdrop #d9d6cf
+pointer off
+
+play 300
+hold 600
+view yaw 24 pitch 20 roll 1 spread 34 over 1500
+hold 2600
+home over 1200
+hold 1300
+play end
