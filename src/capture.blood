@@ -1,0 +1,472 @@
+/// Recording: runs the steps against the page one frame at a time and writes down what it shows.
+/// The page's clock only moves between frames, so every frame is complete and repeatable.
+namespace cinema
+
+pub struct CaptureOptions {
+    pub width: u32 = 1440
+    pub height: u32 = 900
+    pub fps: u32 = 60
+    pub browser: str = ""
+    /// Hosts the page may reach besides this machine.
+    pub hosts: Vec<str> = []
+    /// Also keep the browser's own picture of every frame.
+    pub reference: bool = false
+}
+
+priv struct Recorder {
+    browser: Browser
+    take: Take
+    naming: Naming
+    ticks: u64
+    fps: u32
+    network: bool
+    pointer: (f32, f32)
+    /// Commands sent but not yet answered.
+    waiting: Vec<u64>
+    last_raw: Vec<u8>
+    last_shot: Vec<u8>
+    shots: u32
+    reference: bool
+    dir: str
+    last_form: str
+    /// Where the text cursor stands, and since when.
+    caret: str
+    caret_since: u64
+    focus: str
+    /// Web fonts loaded so far.
+    sheets: Vec<Loaded>
+    /// Which files in the take hold them, and which of those have a cut for each letter size.
+    files: Map<str, str>
+    sized: Set<str>
+}
+
+/// Finds a target: by `data-layer`, then `id`, then CSS selector, then by exact visible text.
+priv const FIND: str = "() => { const want = %; if (want === 'page') return JSON.stringify([innerWidth / 2, innerHeight / 2]); const shown = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }; let all = []; for (const q of [`[data-layer=\"$${CSS.escape(want)}\"]`, `#$${CSS.escape(want)}`, want]) { try { all = [...document.querySelectorAll(q)].filter(shown) } catch {} if (all.length) break } if (!all.length) all = [...document.querySelectorAll('body *')].filter(e => shown(e) && e.children.length === 0 && e.textContent.trim() === want); if (!all.length) return ''; const r = all[0].getBoundingClientRect(); return JSON.stringify([r.x + r.width / 2, r.y + r.height / 2]) }"
+
+/// What form fields show, which the browser leaves out of its layout report: the text, where each
+/// line stands, and the text cursor. Private fields answer with nothing. It answers from inside an
+/// animation frame, so by then every animation has caught up with the clock.
+priv const FIELDS: str = "() => new Promise(done => requestAnimationFrame(() => { const pen = new OffscreenCanvas(1, 1).getContext('2d'), n = parseFloat, on = document.activeElement; const fields = [...document.querySelectorAll('input,textarea,select')].map(e => { const c = getComputedStyle(e), kind = e.localName === 'input' ? e.type : e.localName, out = { lines: [], color: c.color, fade: 1, caret: -1, native: '' }; if (!e.offsetWidth || kind === 'hidden') return out; if (kind === 'password' || e.closest('[data-private]') || /^cc-|password|one-time-code/.test(e.getAttribute('autocomplete') || '')) return out; if (['checkbox', 'radio', 'range', 'color', 'file', 'image', 'date', 'time', 'month', 'week', 'datetime-local'].includes(kind)) { if (c.appearance !== 'none') out.native = kind; return out } const value = kind === 'select' ? (e.selectedOptions[0] ? e.selectedOptions[0].label : '') : e.value, hint = !value && e.placeholder ? e.placeholder : ''; if (hint) { const p = getComputedStyle(e, '::placeholder'); out.color = p.color; out.fade = n(p.opacity) } pen.font = `$${c.fontStyle} $${c.fontWeight} $${c.fontSize} $${c.fontFamily}`; pen.letterSpacing = c.letterSpacing === 'normal' ? '0px' : c.letterSpacing; const m = pen.measureText('x'), up = Math.round(m.fontBoundingBoxAscent), tall = up + Math.round(m.fontBoundingBoxDescent), size = t => pen.measureText(t).width; const r = e.getBoundingClientRect(), k = r.width / e.offsetWidth, left = n(c.borderLeftWidth) + n(c.paddingLeft), top = n(c.borderTopWidth) + n(c.paddingTop); const wide = e.clientWidth - n(c.paddingLeft) - n(c.paddingRight), high = e.clientHeight - n(c.paddingTop) - n(c.paddingBottom); const step = c.lineHeight === 'normal' ? tall : n(c.lineHeight), many = kind === 'textarea', rows = []; if (many) { for (const part of (hint || value).split('\\n')) { let row = ''; for (const word of part.split(/(?<= )/)) { if (row && size((row + word).trimEnd()) > wide) { rows.push(row); row = '' } row += word } rows.push(row) } } else rows.push(hint || value); const place = (t, i) => { const w = size(t), slack = ['center', '-webkit-center'].includes(c.textAlign) ? (wide - w) / 2 : ['right', 'end'].includes(c.textAlign) ? wide - w : 0; const y = Math.floor((step - tall) / 2) + (many ? top + i * step - e.scrollTop : top + (high - step) / 2); return { text: t, x: r.x + (left + slack - e.scrollLeft) * k, y: r.y + y * k, w: w * k, h: tall * k } }; out.lines = rows.map(place); if (e === on && !e.readOnly && kind !== 'select' && (!many || rows.length === 1)) { let at = value.length; try { if (e.selectionStart === e.selectionEnd && e.selectionEnd !== null) at = e.selectionEnd; else if (e.selectionEnd !== null) at = -1 } catch {} if (at >= 0) out.caret = place(hint ? '' : rows[0], 0).x + size(value.slice(0, at)) * k } return out }); done(JSON.stringify({ focused: !!on && on !== document.body, caret: on ? getComputedStyle(on).caretColor : '', fields })) }))"
+
+/// The root's custom properties that hold colors, resolved by a canvas that never joins the page.
+priv const TOKENS: str = "() => { const pen = new OffscreenCanvas(1, 1).getContext('2d'); const out = []; for (const [name, value] of document.documentElement.computedStyleMap()) { const v = String(value).trim(); if (name.startsWith('--') && CSS.supports('color', v)) { pen.fillStyle = v; out.push({ name, value: pen.fillStyle }) } } return JSON.stringify(out) }"
+
+/// The address to open for what the person typed: a file becomes `file://`, and a web address must
+/// be on this machine or one the person allowed.
+pub fn page_address(given: str, hosts: [str]) -> str needs { std.sys.Fs } fails { Fault } {
+    if given.starts_with("http://") || given.starts_with("https://") {
+        let rest = given[given.find("//") ?? 0..].clone()
+        let authority = rest[2..rest.find_from("/", 2) ?? rest.len()].clone()
+        if authority.contains("@") { fail Fault { msg: "an address with a user name or password in it is not recorded" } }
+        let host = authority[..authority.find(":") ?? authority.len()].clone()
+        if host == "localhost" || host == "127.0.0.1" { return given.clone() }
+        for h in hosts { if h == host { return given.clone() } }
+        fail Fault { msg: "$host is not this machine. Cinema records local apps; pass --allow-host $host if you mean it" }
+    }
+    if given.contains("://") { fail Fault { msg: "only files and http addresses can be recorded" } }
+    let full = std.sys.Fs.resolve(given) catch { _ => fail Fault { msg: "there is no file at $given" } }
+    "file://$full"
+}
+
+priv fn Recorder.now(r: Recorder) -> u64 { (r.ticks * 1000 + r.fps.to_u64() / 2) / r.fps.to_u64() }
+
+priv fn Recorder.event(mut r: Recorder, kind: str, target: str) {
+    let t = r.now()
+    r.take.events.push(Event { t, kind: kind.clone(), x: r.pointer.0, y: r.pointer.1, target: target.clone() })
+}
+
+priv fn Recorder.queue(mut r: Recorder, method: str, params: str) fails { Fault } {
+    let id = r.browser.send(method, params)?
+    r.waiting.push(id)
+}
+
+/// Skips the message's own number, which is all that differs between two identical answers.
+priv fn payload(raw: [u8]) -> [u8] from { raw } {
+    let at = std.bytes.find_byte(raw, 0, raw.len(), ',')
+    raw[at..]
+}
+
+priv fn Recorder.look(mut r: Recorder) needs { std.sys.Fs } fails { Fault } {
+    let shown = r.browser.ask(FIELDS)?
+    let form = std.json.decode<Form>(shown) ?? Form {}
+    let caret: str = ""
+    for f in form.fields { if f.caret >= 0.0 { caret = "${f.caret} ${f.lines[0].text}" } }
+    if caret != r.caret {
+        r.caret = caret
+        r.caret_since = r.now()
+    }
+    // The text cursor blinks on the page's clock, half a second each way.
+    let blink = (r.now() - r.caret_since) % 1000 >= 500
+    let raw = r.browser.call("DOMSnapshot.captureSnapshot", snapshot_params())?
+    shown.push(if blink { "off" } else { "on" })
+    if !payload(raw).eq(payload(r.last_raw)) || shown != r.last_form || r.take.scenes.is_empty() {
+        let c = std.json.Cursor.new(raw)
+        let snap = try { c.field("result")?.decode<Snapshot>()? } catch {
+            e => fail Fault { msg: "cannot read the page's layout: ${e.format()}" }
+        }
+        let scene = read_scene(move snap, form, blink, mut r.naming, mut r.take)
+        let same = r.take.scenes.len() > 0 && r.take.scenes[r.take.scenes.len() - 1].layers == scene.layers
+        if !same { r.take.scenes.push(move scene) }
+        r.last_raw = move raw
+        r.last_form = shown
+    }
+    r.find_focus(form.focused)?
+    let scene = (r.take.scenes.len() - 1).to_u32()
+    let shot: Option<u32> = if r.reference { .Some(r.photograph()?) } else { .None }
+    let t = r.now()
+    r.take.frames.push(Frame { t, scene, focus: r.focus.clone(), shot })
+}
+
+priv fn Recorder.find_focus(mut r: Recorder, focused: bool) fails { Fault } {
+    if !focused {
+        r.focus = ""
+        return
+    }
+    let object = try {
+        let raw = r.browser.call("Runtime.evaluate", "{\"expression\":\"document.activeElement\"}")?
+        std.json.Cursor.new(raw).field("result")?.field("result")?.str_or("objectId", "")?
+    } catch {
+        Fault { msg } => fail Fault { msg }
+        _ => ""
+    }
+    let key = try {
+        let raw = r.browser.call("DOM.describeNode", "{\"objectId\":${std.json.encode(object)}}")?
+        std.json.Cursor.new(raw).field("result")?.field("node")?.field("backendNodeId")?.as_u64()?
+    } catch {
+        Fault { msg } => fail Fault { msg }
+        _ => 0
+    }
+    let now = r.naming.name_of(key) ?? ""
+    // Focus on something unnamed is reported as the named layer around it.
+    let cut = now.find("/") ?? now.len()
+    r.focus = now[..cut].clone()
+}
+
+/// Saves the browser's own picture of this frame, or reuses the last one if nothing moved.
+priv fn Recorder.photograph(mut r: Recorder) -> u32 needs { std.sys.Fs } fails { Fault } {
+    let raw = r.browser.call("Page.captureScreenshot", "{\"format\":\"png\",\"optimizeForSpeed\":true}")?
+    if payload(raw).eq(payload(r.last_shot)) { return r.shots - 1 }
+    let png = try { std.enc.base64_decode_vec(std.json.Cursor.new(raw).field("result")?.field("data")?.as_str_raw()?, .Standard)? } catch {
+        _ => fail Fault { msg: "the browser returned no picture" }
+    }
+    write_file("${r.dir}/reference/${r.shots}.png", png)?
+    r.last_shot = move raw
+    r.shots += 1
+    r.shots - 1
+}
+
+pub fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.write(path, bytes) catch { e => fail Fault { msg: "cannot write $e" } }
+}
+
+/// One frame: time passes, the page answers whatever input was queued, and the result is recorded.
+priv fn Recorder.tick(mut r: Recorder) needs { std.sys.Fs } fails { Fault } {
+    let before = r.now()
+    r.ticks += 1
+    let ms = (r.now() - before).to_f64()
+    if r.waiting.len() > 0 {
+        // Input lands while time stands still, so what it sets off starts with this frame.
+        for id in move std.mem.take(mut r.waiting) { let _ = r.browser.reply(id)? }
+    }
+    if !r.browser.advance(ms, r.network)? {
+        r.network = false
+        r.naming.gap(mut r.take, "the page keeps a request open, so its loading times are not repeatable")
+        let _ = r.browser.advance(ms, false)?
+    }
+    r.look()?
+}
+
+priv fn Recorder.run_for(mut r: Recorder, ms: f32) needs { std.sys.Fs } fails { Fault } {
+    let end = r.now() + (std.f32.max(ms, 0.0) + 0.5).to_u64()
+    while r.now() < end { r.tick()? }
+}
+
+priv fn Recorder.mouse(mut r: Recorder, kind: str, pressed: bool) fails { Fault } {
+    let button = if kind == "mouseMoved" { "none" } else { "left" }
+    let held: u64 = if pressed { 1 } else { 0 }
+    let clicks: u64 = if kind == "mouseMoved" { 0 } else { 1 }
+    r.queue("Input.dispatchMouseEvent", "{\"type\":\"$kind\",\"x\":${r.pointer.0},\"y\":${r.pointer.1},\"button\":\"$button\",\"buttons\":$held,\"clickCount\":$clicks}")?
+}
+
+/// Glides the pointer to `target`, taking longer over longer distances, as a hand does.
+priv fn Recorder.go_to(mut r: Recorder, target: str, over: Option<f32>) needs { std.sys.Fs } fails { Fault } {
+    let found = r.browser.ask(FIND.replace("%", std.json.encode(target)))?
+    let (tx, ty) = try {
+        let c = std.json.Cursor.new(found)
+        (c.index(0)?.as_f64()?.to_f32(), c.index(1)?.as_f64()?.to_f32())
+    } catch { _ => fail Fault { msg: "at ${r.now()} ms: nothing on the page is called `$target`" } }
+    if tx < 0.0 || ty < 0.0 || tx >= r.take.width.to_f32() || ty >= r.take.height.to_f32() {
+        fail Fault { msg: "at ${r.now()} ms: `$target` is outside the window; scroll to it first" }
+    }
+    let (sx, sy) = r.pointer
+    let distance = (tx - sx).hypot(ty - sy)
+    let ms = over ?? std.f32.clamp(240.0 + distance * 0.6, 280.0, 900.0)
+    let start = r.now()
+    let end = start + ms.to_u64()
+    while r.now() < end {
+        let next = std.f32.min((r.now() - start).to_f32() + 1000.0 / r.fps.to_f32(), ms) / std.f32.max(ms, 1.0)
+        let u = motion.ease_at(.CubicInOut, next)
+        // A slight arc: hands pivot, they do not slide along rulers.
+        let bow = (u * std.f32.PI).sin() * std.f32.min(distance * 0.04, 18.0)
+        let along = std.f32.max(distance, 1.0)
+        r.pointer = (sx + (tx - sx) * u + (ty - sy) / along * bow, sy + (ty - sy) * u - (tx - sx) / along * bow)
+        r.mouse("mouseMoved", false)?
+        r.tick()?
+        r.event("move", "")
+    }
+}
+
+priv fn Recorder.perform(mut r: Recorder, step: Step) needs { std.sys.Fs } fails { Fault } {
+    match step {
+        .Wait(ms) => r.run_for(ms)?
+        .Move { target, over } => r.go_to(target, over)?
+        .Click { target, over } => {
+            r.go_to(target, over)?
+            r.event("down", target)
+            r.mouse("mousePressed", true)?
+            r.run_for(70.0)?
+            r.event("up", target)
+            r.mouse("mouseReleased", false)?
+            r.run_for(50.0)?
+        }
+        .Type { text, over } => {
+            let count = std.num.max(utf16_length(text), 1).to_f32()
+            let start = r.now().to_f32()
+            let i: f32 = 0.0
+            for c in text.chars() {
+                let key = ""
+                std.text.push_scalar(mut key, c)
+                r.event("key", "")
+                r.queue("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":${std.json.encode(key)},\"text\":${std.json.encode(key)}}")?
+                r.queue("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":${std.json.encode(key)}}")?
+                i += 1.0
+                r.run_for(std.f32.max(start + over * i / count - r.now().to_f32(), 1.0))?
+            }
+        }
+        .Press(key) => {
+            let params = key_params(key) ?? ""
+            r.event("key", "")
+            r.queue("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",$params}")?
+            r.queue("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$params}")?
+            r.run_for(50.0)?
+        }
+        .Scroll { target, by, over } => {
+            r.go_to(target, .None)?
+            let start = r.now()
+            let done: f32 = 0.0
+            while r.now() < start + over.to_u64() {
+                let u = std.f32.min(((r.now() - start).to_f32() + 1000.0 / r.fps.to_f32()) / std.f32.max(over, 1.0), 1.0)
+                let to = motion.ease_at(.CubicInOut, u) * by
+                r.event("scroll", target)
+                r.queue("Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":${r.pointer.0},\"y\":${r.pointer.1},\"deltaX\":0,\"deltaY\":${to - done}}")?
+                done = to
+                r.tick()?
+            }
+        }
+        .Mark(name) => r.event("mark", name)
+    }
+}
+
+/// The file extension its first bytes call for, or `.None` for a kind the painter cannot read.
+priv fn font_kind(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 4 { return .None }
+    if bytes[0..4].eq(b"\x00\x01\x00\x00") || bytes[0..4].eq(b"true") || bytes[0..4].eq(b"ttcf") { return .Some("ttf") }
+    .None
+}
+
+/// A web font the page has loaded.
+priv struct Loaded { family: str, italic: bool, light: u32, heavy: u32, latin: bool, src: str }
+
+/// Copies the font behind each text style into the take. Web fonts come out of the page's own
+/// memory; local ones are looked up with fontconfig.
+priv fn Recorder.collect_fonts(mut r: Recorder) needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    for raw in r.browser.drain("CSS.fontsUpdated") {
+        let _ = try {
+            if std.json.Cursor.new(raw).field("params")?.get_field("font")? is .Some(f) {
+                let weights = f.str_or("fontWeight", "400")?
+                let gap = weights.find(" ") ?? weights.len()
+                let light = parse_number(weights[..gap]).to_u32()
+                let range = f.str_or("unicodeRange", "")?
+                r.sheets.push(Loaded {
+                    family: f.str_or("fontFamily", "")?, italic: f.str_or("fontStyle", "")? != "normal", src: f.str_or("src", "")?
+                    light, heavy: if gap < weights.len() { parse_number(weights[gap + 1..]).to_u32() } else { light }
+                    latin: range.is_empty() || range.starts_with("U+0-") || range.contains("U+0000")
+                })
+            }
+        }
+    }
+    for use in move std.mem.take(mut r.naming.fonts) {
+        let raw = r.browser.call("DOM.getDocument", "{\"depth\":0}")?
+        raw = r.browser.call("DOM.pushNodesByBackendIdsToFrontend", "{\"backendNodeIds\":[${use.node}]}")?
+        let (name, custom) = try {
+            let node = std.json.Cursor.new(raw).field("result")?.field("nodeIds")?.index(0)?.as_u64()?
+            raw = r.browser.call("CSS.getPlatformFontsForNode", "{\"nodeId\":$node}")?
+            let best: (str, bool, f64) = ("", false, 0.0)
+            let list = std.json.Cursor.new(raw).field("result")?.field("fonts")?
+            while list.next_elem()? is .Some(f) {
+                let count = f.field("glyphCount")?.as_f64()?
+                if count > best.2 { best = (f.str_or("postScriptName", "")?, f.bool_or("isCustomFont", false)?, count) }
+            }
+            (best.0.clone(), best.1)
+        } catch {
+            Fault { msg } => fail Fault { msg }
+            _ => ("", false)
+        }
+        let source = name.clone()
+        if custom {
+            let near: u32 = std.u32.MAX
+            for s in r.sheets {
+                let off = if use.weight < s.light { s.light - use.weight } else if use.weight > s.heavy { use.weight - s.heavy } else { 0 }
+                if !s.latin { off += 1000 }
+                if use.family.contains(s.family) && s.italic == use.italic && off < near {
+                    near = off
+                    source = s.src.clone()
+                }
+            }
+        }
+        let file = r.files.get(source) ?? ""
+        if file.is_empty() {
+            let bytes = unpack_font(if custom { r.resource(source)? } else { local_font(name) })
+            let .Some(kind) = font_kind(bytes) else {
+                r.naming.gap(mut r.take, "the font `$name` is not a TrueType file, so its text is not drawn")
+                continue
+            }
+            file = "fonts/${r.files.len()}.$kind"
+            if has_sizes(bytes) { let _ = r.sized.insert(file.clone()) }
+            write_file("${r.dir}/$file", bytes)?
+            r.files.insert(source, file.clone())
+        }
+        let size = if r.sized.contains(file) { use.size } else { 0.0f32 }
+        let face = Face { family: use.family, weight: use.weight, italic: use.italic, size, file }
+        if !r.take.faces.contains(face) { r.take.faces.push(move face) }
+    }
+}
+
+priv fn local_font(name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
+    let command = std.sys.Command {
+        program: "fc-list", args: ["-f", "%{file}\n", ":postscriptname=$name"], cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 5_000_000_000
+    }
+    let found = try { std.sys.run_bytes(command, 4096)?.stdout } catch { _ => [] }
+    let list = std.text.from_utf8_lossy(found)
+    std.sys.Fs.read(list[..list.find("\n") ?? list.len()]) ?? []
+}
+
+/// What the page already loaded from `url`.
+priv fn Recorder.resource(mut r: Recorder, url: str) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+    if url.starts_with("data:") {
+        let comma = url.find(",") ?? return []
+        if !url[..comma].ends_with(";base64") { return [] }
+        return std.enc.base64_decode_vec(url[comma + 1..], .Standard) ?? []
+    }
+    if url.starts_with("file://") {
+        let path = ""
+        std.enc.push_percent_decode_lossy(mut path, url[7..])
+        return std.sys.Fs.read(path) ?? []
+    }
+    let raw = r.browser.call("Page.getFrameTree", "{}")?
+    let frame = try { std.json.Cursor.new(raw).field("result")?.field("frameTree")?.field("frame")?.field("id")?.as_str()? } catch { _ => return [] }
+    raw = try { r.browser.call("Page.getResourceContent", "{\"frameId\":\"$frame\",\"url\":${std.json.encode(url)}}")? } catch { _ => return r.load(frame, url)? }
+    try {
+        let body = std.json.Cursor.new(raw).field("result")?
+        let text = body.field("content")?.as_str()?
+        if body.bool_or("base64Encoded", false)? { std.enc.base64_decode_vec(text, .Standard)? } else { std.bytes.of_str(text) }
+    } catch { _ => [] }
+}
+
+/// Asks the browser to load `url` again, for resources it does not keep once they are decoded.
+priv fn Recorder.load(mut r: Recorder, frame: str, url: str) -> Vec<u8> fails { Fault } {
+    let out: Vec<u8> = []
+    try {
+        let raw = r.browser.call("Network.loadNetworkResource", "{\"frameId\":\"$frame\",\"url\":${std.json.encode(url)},\"options\":{\"disableCache\":false,\"includeCredentials\":false}}")?
+        let stream = std.json.Cursor.new(raw).field("result")?.field("resource")?.field("stream")?.as_str()?
+        loop {
+            let part = r.browser.call("IO.read", "{\"handle\":\"$stream\"}")?
+            let body = std.json.Cursor.new(part).field("result")?
+            let text = body.field("data")?.as_str()?
+            out.append_move(if body.bool_or("base64Encoded", false)? { std.enc.base64_decode_vec(text, .Standard)? } else { std.bytes.of_str(text) })
+            if body.bool_or("eof", true)? { break }
+        }
+        let _ = r.browser.call("IO.close", "{\"handle\":\"$stream\"}")?
+    } catch {
+        Fault { msg } => fail Fault { msg }
+        _ => return []
+    }
+    out
+}
+
+priv fn Recorder.collect_images(mut r: Recorder) needs { std.sys.Fs } fails { Fault } {
+    let markup: Map<str, str> = Map.new()
+    for one in move std.mem.take(mut r.naming.images) {
+        let bytes = r.resource(one.url)?
+        let text = std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 400)])
+        if text.contains("<svg") { markup.insert(one.file.clone(), std.text.from_utf8_lossy(bytes)) } else if (try image.inspect(bytes, image.Caps.default())).is_err() {
+            r.naming.gap(mut r.take, "an image could not be read back from the page and is left blank")
+        } else { write_file("${r.dir}/${one.file}", bytes)? }
+    }
+    if markup.len() == 0 { return }
+    for scene in mut r.take.scenes {
+        for layer in mut scene.layers {
+            if markup.lookup(layer.image) is .Some(svg) {
+                layer.svg = svg
+                layer.image = ""
+            }
+        }
+    }
+}
+
+/// Records `address` while following `steps`, into the folder `dir`. `progress` is told the time.
+pub fn capture(address: str, steps: [Step], dir: str, options: CaptureOptions, progress: (u64) -> ()) -> Take needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    for sub in ["fonts", "images", "reference"] {
+        std.sys.Fs.make_dir_all("$dir/$sub") catch { e => fail Fault { msg: "cannot create $e" } }
+    }
+    let r = Recorder {
+        browser: Browser.open(options.browser, options.width, options.height, options.hosts)?
+        take: Take { width: options.width, height: options.height }
+        naming: Naming {}
+        ticks: 0, fps: options.fps, network: true
+        pointer: (options.width.to_f32() * 0.62, options.height.to_f32() * 0.72)
+        waiting: [], last_raw: [], last_shot: [], shots: 0, reference: options.reference, dir: dir.clone()
+        last_form: "", caret: "", caret_since: 0, focus: "", sheets: [], files: Map.new(), sized: Set.new()
+    }
+    defer Recorder.close(move r)
+    r.browser.call("DOM.enable", "{}")?
+    r.browser.call("CSS.enable", "{}")?
+    // The page loads on its own clock too, and settles for a second before the first frame.
+    r.queue("Page.navigate", "{\"url\":${std.json.encode(address)}}")?
+    r.mouse("mouseMoved", false)?
+    if !r.browser.advance(1000.0, true)? {
+        r.network = false
+        let _ = r.browser.advance(1000.0, false)?
+    }
+    for id in move std.mem.take(mut r.waiting) { let _ = r.browser.reply(id)? }
+    if r.browser.ask("() => location.protocol === 'chrome-error:' ? 'dead' : ''")? == "dead" { fail Fault { msg: "nothing answers at $address" } }
+    r.take.title = r.browser.ask("() => document.title")?
+    r.take.tokens = std.json.decode<Vec<Token>>(r.browser.ask(TOKENS)?) ?? []
+    r.event("move", "")
+    r.look()?
+    for step in steps {
+        r.perform(step)?
+        r.collect_fonts()?
+        progress(r.now())
+    }
+    r.take.duration = r.now()
+    r.collect_images()?
+    r.take.dir = dir.clone()
+    for what in load_fonts(r.take)?.missing(r.take) { r.naming.gap(mut r.take, what) }
+    if r.reference && r.naming.hid { r.naming.gap(mut r.take, "text marked `data-private` is left out, but the reference pictures show it") }
+    write_file("$dir/take.json", std.bytes.Bytes.into_vec(r.take.encode()))?
+    std.mem.replace(mut r.take, Take { width: 0, height: 0 })
+}
+
+priv fn Recorder.close(move r: Recorder) needs { std.sys.Fs, std.sys.Process } {
+    let Recorder { browser, .. } = move r
+    Browser.close(move browser)
+}
+
+/// Opens a take folder.
+pub fn load_take(dir: str) -> Take needs { std.sys.Fs } fails { Fault } {
+    let text = std.sys.Fs.read_text("$dir/take.json") catch { _ => fail Fault { msg: "$dir is not a take: it has no take.json" } }
+    let take = try { Take.decode(text)? } catch { Fault { msg } => fail Fault { msg: "$dir: $msg" } }
+    take.dir = dir.clone()
+    take
+}

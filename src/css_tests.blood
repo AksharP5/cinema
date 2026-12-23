@@ -1,0 +1,36 @@
+namespace cinema
+
+test "computed colors in every syntax the browser reports" {
+    assert parse_color("rgb(255, 122, 69)") is .Some(c) && c == Color { r: 255, g: 122, b: 69, a: 255 }
+    assert parse_color("rgba(0, 0, 0, 0.5)") is .Some(c) && c.a >= 127 && c.a <= 128
+    assert parse_color("#5b8cff") is .Some(c) && c == Color { r: 91, g: 140, b: 255, a: 255 }
+    assert parse_color("color(srgb 1 0.5 0 / 0.25)") is .Some(c) && c == Color { r: 255, g: 128, b: 0, a: 64 }
+    // oklab and oklch are the same space, so white and mid grey have to agree.
+    assert parse_color("oklab(1 0 0)") is .Some(c) && c == Color { r: 255, g: 255, b: 255, a: 255 }
+    assert parse_color("no-such-color") is .None
+}
+
+test "a shadow list splits outside its color functions" {
+    let s = parse_shadows("rgba(0, 0, 0, 0.55) 0px 18px 48px -4px, rgb(1, 2, 3) 1px 2px 0px 0px inset")
+    assert s.len() == 2
+    assert s[0].y == 18.0 && s[0].blur == 48.0 && s[0].spread == 0.0 - 4.0 && !s[0].inset
+    assert s[1].inset && s[1].color == Color { r: 1, g: 2, b: 3, a: 255 }
+}
+
+test "a gradient keeps its angle and spreads stops that have no position" {
+    let .Some(g) = parse_gradient("linear-gradient(90deg, rgb(0, 0, 0), rgb(9, 9, 9), rgb(255, 255, 255) 80%)") else { assert false; return }
+    assert g.angle == 90.0 && g.stops.len() == 3
+    assert g.stops[1].at == 0.5 && g.stops[2].at == 0.8
+    assert parse_gradient("radial-gradient(red, blue)") is .None
+}
+
+test "a border needs a style, and rotation is not upright" {
+    let s = Style {}
+    s.set("border-top-width", "2px")
+    s.set("border-top-color", "rgb(1, 1, 1)")
+    assert s.paints()
+    s.set("border-top-style", "none")
+    assert !s.paints()
+    assert parse_scale("matrix(0.94, 0, 0, 0.94, 0, 0)") is .Some(_)
+    assert parse_scale("matrix(0.7, 0.7, -0.7, 0.7, 0, 0)") is .None
+}

@@ -1,0 +1,25 @@
+namespace cinema
+
+test "WOFF2 counts, in all four of their spellings" {
+    let bytes: [u8; 9] = [7, 255, 253, 254, 0, 253, 1, 250, 255]
+    let r = Reel { at: 0, end: 8 }
+    assert r.count(bytes) == 7 && r.count(bytes) == 506 && r.count(bytes) == 506 && r.count(bytes) == 506
+}
+
+test "WOFF2 point steps carry a sign for each axis" {
+    let bytes: [u8; 3] = [0x25, 0x10, 0x20]
+    let r = Reel { at: 0, end: 3 }
+    assert step(21, mut r, bytes) == (3, -6)
+    assert step(3, mut r, bytes) == (0, 272)
+}
+
+test "a master fades out toward the edges of its range" {
+    assert pull(0.5, 0.0, 0.5, 1.0) == 1.0 && pull(0.25, 0.0, 0.5, 1.0) == 0.5 && pull(1.0, 0.0, 0.5, 1.0) == 0.0
+    // An axis the master does not mention has no say.
+    assert pull(0.7, 0.0, 0.0, 0.0) == 1.0
+}
+
+test "a damaged font is turned away rather than read" {
+    assert unpack_font(b"wOF2 and then nothing that makes any sense at all, really".to_vec()).is_empty()
+    assert Font.parse(b"\x00\x01\x00\x00 too short".to_vec(), 400, 16.0) is .None
+}

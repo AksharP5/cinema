@@ -1,0 +1,236 @@
+/// The `cinema` command.
+namespace cinema
+
+pub const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+pub enum Cinema {
+    @cli.Command(help: "Record a local page while following a steps file")
+    Capture {
+        @cli.Command(positional: true, help: "An .html file, or an address on this machine")
+        page: str,
+        @cli.Command(short: "s", value_name: "FILE", help: "What to do on the page")
+        steps: str,
+        @cli.Command(short: "o", value_name: "DIR", help: "Folder for the take")
+        out: str,
+        @cli.Command(value_name: "WxH", default: "1440x900", help: "Window size")
+        size: str,
+        @cli.Command(value_name: "N", default: "60", help: "Frames per second")
+        fps: u32,
+        @cli.Command(help: "Also keep the browser's own pixels, for `check` and `original`")
+        reference: bool,
+        @cli.Command(value_name: "HOST", help: "Another host the page may reach (repeatable)")
+        allow_host: Vec<str>,
+        @cli.Command(value_name: "PATH", help: "Chromium or Chrome to use")
+        browser: Option<str>,
+    },
+    @cli.Command(help: "List what is on screen at one moment of a take")
+    Layers {
+        @cli.Command(positional: true, help: "A take folder, or shared scene JSON")
+        take: str,
+        @cli.Command(value_name: "TIME", default: "0", help: "A mark, or a time in ms")
+        at: str,
+        @cli.Command(help: "Include parts the page did not name")
+        all: bool,
+    },
+    @cli.Command(help: "Paint one moment of a take or film")
+    Still {
+        @cli.Command(positional: true, help: "A .film, a take folder, or shared scene JSON")
+        source: str,
+        @cli.Command(value_name: "TIME", default: "0", help: "A time in ms, or a mark of a take")
+        at: str,
+        @cli.Command(short: "o", value_name: "FILE", help: "The .png to write")
+        out: str,
+    },
+    @cli.Command(help: "Render a take or film to video")
+    Render {
+        @cli.Command(positional: true, help: "A .film, a take folder, or shared scene JSON")
+        source: str,
+        @cli.Command(short: "o", value_name: "PATH", help: "A .mp4, .webm or .gif, or a folder for PNGs")
+        out: str,
+    },
+    @cli.Command(help: "Measure a replay against the browser's own pixels")
+    Check {
+        @cli.Command(positional: true, help: "A take recorded with --reference")
+        take: str,
+        @cli.Command(short: "o", value_name: "FILE", help: "Write the worst frame as a .png: replay, original, difference")
+        out: Option<str>,
+        @cli.Command(value_name: "PERCENT", help: "Fail if more than this share of pixels is visibly different")
+        max: Option<f64>,
+    },
+    @cli.Command(help: "Write a take as shared scene JSON")
+    Export {
+        @cli.Command(positional: true, help: "A take folder")
+        take: str,
+        @cli.Command(short: "o", value_name: "FILE", help: "The .json to write")
+        out: str,
+        @cli.Command(help: "Include parts the page did not name")
+        all: bool,
+    },
+    @cli.Command(help: "Print the version")
+    Version,
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let command = try { cli.try_parse_env_as<Cinema>("cinema", "Record a page as layers. Replay it, edit it, film it.")? } catch { u => return cli.report(u) }
+    try {
+        provide { std.tasks.PoolTasks } { run(command)? }
+        0
+    } catch {
+        Fault { msg } => {
+            std.sys.Stdio.eprintln("cinema: $msg")
+            1
+        }
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$text\n") }
+
+priv fn seconds(ms: u64) -> str { "${ms / 1000}.${(ms % 1000) / 100} s" }
+
+/// Opens anything that can be shown: a film, a take, or shared scene JSON.
+priv fn open(path: str) -> (Film, Take) needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    if path.ends_with(".film") {
+        let text = std.sys.Fs.read_text(path) catch { _ => fail Fault { msg: "cannot read $path" } }
+        let film = try { read_film(text, std.path.parent(path) ?? ".")? } catch { Fault { msg } => fail Fault { msg: "$path: $msg" } }
+        let (_, take) = open(film.take)?
+        if film.width == 0 {
+            film.width = take.width
+            film.height = take.height
+        }
+        if film.pad * 2.0 >= std.num.min(film.width, film.height).to_f64() { fail Fault { msg: "$path: the padding leaves no room for the page" } }
+        return (move film, move take)
+    }
+    let take = if path.ends_with(".json") {
+        let text = std.sys.Fs.read_text(path) catch { _ => fail Fault { msg: "cannot read $path" } }
+        try { import_json(text, plain_font()?)? } catch { Fault { msg } => fail Fault { msg: "$path: $msg" } }
+    } else { load_take(path)? }
+    let film = plain_film(take)
+    (move film, move take)
+}
+
+/// A sans-serif TrueType font from this machine.
+priv fn plain_font() -> str needs { std.sys.Process } fails { Fault } {
+    let ask = std.sys.Command { program: "fc-match", args: ["-f", "%{file}", "sans-serif:fontformat=TrueType"], cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 5_000_000_000 }
+    let found = try { std.sys.run_bytes(ask, 4096)?.stdout } catch { _ => fail Fault { msg: "fontconfig (fc-match) is needed to find a font" } }
+    std.text.from_utf8_lossy(found)
+}
+
+priv fn time_of(take: Take, at: str) -> u64 fails { Fault } {
+    if at == "end" { return take.duration }
+    if take.mark(at) is .Some(t) { return t }
+    std.num.parse_u64(at) catch { _ => fail Fault { msg: "`$at` is neither a mark nor a time in ms" } }
+}
+
+priv fn run(command: Cinema) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Fault } {
+    match command {
+        .Capture { page, steps, out, size, fps, reference, allow_host, browser } => {
+            let text = std.sys.Fs.read_text(steps) catch { _ => fail Fault { msg: "cannot read $steps" } }
+            let list = try { read_steps(text)? } catch { Fault { msg } => fail Fault { msg: "$steps: $msg" } }
+            let (width, height) = size_of(Line { number: 1, words: ["--size", size.clone()] }) catch { _ => fail Fault { msg: "`$size` should be a size like 1440x900, with even sides" } }
+            if fps == 0 || fps > 240 { fail Fault { msg: "--fps takes a number from 1 to 240" } }
+            let started = std.perf.now_ns()
+            let options = CaptureOptions { width, height, fps, browser: (browser ?? "").clone(), hosts: allow_host.clone(), reference }
+            let take = capture(page_address(page, allow_host)?, list, out, options) { _ => () }?
+            say("$out  ${seconds(take.duration)}, ${take.frames.len()} frames, ${take.scenes.len()} of them different, recorded in ${seconds((std.perf.now_ns() - started) / 1_000_000)}")
+            for g in take.gaps { say("  note: $g") }
+        }
+        .Layers { take: path, at, all } => {
+            let (_, take) = open(path)?
+            let f = take.frames[take.at(time_of(take, at)?)]
+            say("${f.t} ms${if f.focus.is_empty() { "" } else { ", focus on ${f.focus}" }}, back to front")
+            for e in elements(take.scenes[f.scene.to_u64()], all) {
+                say("  ${pad(e.id, 24)} ${pad("${nearest(e.x)},${nearest(e.y)}", 11)} ${pad("${nearest(e.w)}x${nearest(e.h)}", 11)} ${e.text}".trim_end())
+            }
+        }
+        .Still { source, at, out } => {
+            let (film, take) = open(source)?
+            let ms = if source.ends_with(".film") { std.num.parse_u64(at) catch { _ => fail Fault { msg: "a film is asked for by time in ms" } } } else { time_of(take, at)? }
+            dress(mut take, film)
+            let assets = load_assets(take)?
+            let styles = take.styles()
+            let shots = film.plan(take, styles)?
+            let i = std.num.min((ms * film.fps.to_u64() + 500) / 1000, shots.len() - 1)
+            let one: Vec<Shot> = [shots.swap_remove(i) catch { _ => fail Fault { msg: "the film is empty" } }]
+            let photos = load_photos(take, one)?
+            let p = Painter.new(film.width.to_u64(), film.height.to_u64())
+            p.shot(assets, take, styles, film, one[0], photos)
+            write_file(out, p.canvas.png()?)?
+        }
+        .Render { source, out } => {
+            let (film, take) = open(source)?
+            dress(mut take, film)
+            let assets = load_assets(take)?
+            let styles = take.styles()
+            let shots = film.plan(take, styles)?
+            let photos = load_photos(take, shots)?
+            let started = std.perf.now_ns()
+            save_film(assets, take, styles, film, shots, photos, out)?
+            let ms = std.num.max((std.perf.now_ns() - started) / 1_000_000, 1)
+            say("$out  ${seconds(shots.len() * 1000 / film.fps.to_u64())}, ${shots.len()} frames in ${seconds(ms)} (${shots.len() * 1000 / ms} per second)")
+        }
+        .Check { take: path, out, max } => {
+            let take = load_take(path)?
+            let assets = load_assets(take)?
+            let styles = take.styles()
+            let marks = check_take(take, assets, styles)?
+            let off = report(take, marks)
+            if out is .Some(file) { save_worst(take, assets, styles, marks, file)? }
+            if max is .Some(limit) && off > limit { fail Fault { msg: "${round(off)}% of pixels are visibly different, and --max allows $limit%" } }
+        }
+        .Export { take: path, out, all } => {
+            let take = load_take(path)?
+            write_file(out, std.bytes.of_str(export_json(take, all)))?
+        }
+        .Version => say("cinema $VERSION")
+    }
+}
+
+priv fn nearest(v: f32) -> i64 { (v + 0.5).floor().to_i64() }
+
+priv fn pad(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+/// Writes the frame that differs most: the replay, the original, and where they differ.
+priv fn save_worst(take: Take, assets: Assets, styles: [Style], marks: [Mark], file: str) needs { std.sys.Fs } fails { Fault } {
+    let worst: u64 = 0
+    for i in 0..marks.len() { if marks[i].off > marks[worst].off { worst = i } }
+    let p = Painter.new(take.width.to_u64(), take.height.to_u64())
+    p.replay(assets, take.scenes[take.frames[take.at(marks[worst].t)].scene.to_u64()], styles)
+    let name = "${take.dir}/reference/${marks[worst].shot}.png"
+    let data = std.sys.Fs.read(name) catch { _ => fail Fault { msg: "cannot read $name" } }
+    write_file(file, side_by_side(p.canvas, decode_picture(data, name)?).png()?)?
+}
+
+/// Prints the result and returns the share of pixels that are visibly different, in percent.
+priv fn report(take: Take, marks: [Mark]) -> f64 needs { std.sys.Stdio } {
+    let error: f64 = 0.0
+    let off: u64 = 0
+    let worst: u64 = 0
+    let blame: Map<str, u64> = Map.new()
+    for i in 0..marks.len() {
+        error += marks[i].error
+        off += marks[i].off
+        if marks[i].off > marks[worst].off { worst = i }
+        for (id, n) in marks[i].layers {
+            let seen = blame.lookup(id) ?? 0
+            blame.insert(id.clone(), seen + n)
+        }
+    }
+    let area = (take.width * take.height).to_f64()
+    let n = marks.len().to_f64()
+    let share = off.to_f64() / n / area * 100.0
+    say("${marks.len()} different frames compared")
+    say("  mean difference     ${round(error / n / 255.0 * 100.0)}% of full scale")
+    say("  visibly different   ${round(share)}% of pixels")
+    say("  worst frame         ${round(marks[worst].off.to_f64() / area * 100.0)}% of pixels, at ${marks[worst].t} ms")
+    let all: Vec<(str, u64)> = [(id.clone(), v) for (id, v) in blame.entries()]
+    all.sort_by { a, b => b.1.cmp(a.1) }
+    if all.len() > 0 { say("  most of it in       ${std.text.join([all[i].0.clone() for i in 0..std.num.min(all.len(), 4)], ", ")}") }
+    share
+}
+
+priv fn round(v: f64) -> f64 { (v * 1000.0 + 0.5).floor() / 1000.0 }

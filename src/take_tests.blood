@@ -1,0 +1,59 @@
+namespace cinema
+
+priv fn box(id: str, x: f32) -> Layer { Layer { id: id.clone(), x, y: 0.0, w: 10.0, h: 10.0, style: 0 } }
+
+priv fn sample() -> Take {
+    let titled = box("title", 4.0)
+    titled.lines.push(TextLine { x: 4.0, y: 1.0, w: 20.5, h: 12.0, text: "Offline \"sync\"" })
+    Take {
+        title: "Demo"
+        width: 100
+        height: 50
+        duration: 40
+        sheets: [[Rule { p: "color", v: "rgb(1, 2, 3)" }]]
+        scenes: [
+            Scene { layers: [box("page", 0.0), titled.clone()] }
+            Scene { layers: [box("page", 0.0), box("menu", 9.0), move titled] }
+            Scene { layers: [box("menu", 7.0)] }
+        ]
+        frames: [Frame { t: 0, scene: 0 }, Frame { t: 17, scene: 1, focus: "menu" }, Frame { t: 33, scene: 2 }]
+        events: [Event { t: 0, kind: "move", x: 5.0, y: 6.0 }, Event { t: 17, kind: "mark", target: "open" }]
+    }
+}
+
+test "a take survives being saved, with every scene rebuilt from its changes" {
+    let take = sample()
+    let back = Take.decode(take.encode().to_str()?)?
+    assert back.scenes.len() == 3
+    for i in 0..3u64 { assert back.scenes[i].layers == take.scenes[i].layers }
+    assert back.frames[1].focus == "menu"
+    assert back.styles()[0].color == Color { r: 1, g: 2, b: 3, a: 255 }
+}
+
+test "unchanged layers are stored once" {
+    let text = sample().encode().to_str()?
+    assert text.split("\"id\":\"page\"").len() == 2
+}
+
+test "the frame and mark at a moment" {
+    let take = sample()
+    assert take.at(0) == 0 && take.at(16) == 0 && take.at(17) == 1 && take.at(9999) == 2
+    assert take.mark("open") is .Some(t) && t == 17
+    assert take.mark("shut") is .None
+}
+
+test "a take that names a missing layer is refused" {
+    let msg = try {
+        let _ = Take.decode("{\"cinema\":1,\"width\":1,\"height\":1,\"duration\":0,\"styles\":[],\"frames\":[{\"t\":0,\"scene\":0}],\"scenes\":[{\"order\":[\"ghost\"]}]}")?
+        ""
+    } catch { Fault { msg } => msg }
+    assert msg.contains("`ghost`")
+}
+
+test "a layer that ends up inside itself is refused" {
+    let msg = try {
+        let _ = Take.decode("{\"cinema\":1,\"width\":1,\"height\":1,\"duration\":0,\"styles\":[[]],\"frames\":[{\"t\":0,\"scene\":0}],\"scenes\":[{\"order\":[\"a\",\"b\"],\"set\":[{\"id\":\"a\",\"in\":\"b\",\"x\":0,\"y\":0,\"w\":1,\"h\":1,\"style\":0},{\"id\":\"b\",\"in\":\"a\",\"x\":0,\"y\":0,\"w\":1,\"h\":1,\"style\":0}]}]}")?
+        ""
+    } catch { Fault { msg } => msg }
+    assert msg.contains("inside itself")
+}

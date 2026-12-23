@@ -1,0 +1,120 @@
+/// How close a replay comes to the browser's own pixels, measured on every recorded frame.
+namespace cinema
+
+/// A channel this far off, out of 255, counts as a visible difference.
+pub const VISIBLE: u32 = 24
+
+priv struct Judge {
+    painter: Painter
+    /// Frame, picture bytes and result for each comparison this judge makes.
+    jobs: Vec<(u64, Vec<u8>)>
+    marks: Vec<Mark>
+}
+
+/// The result for one distinct moment.
+pub struct Mark {
+    pub t: u64
+    pub shot: u32
+    /// Mean difference per channel, out of 255.
+    pub error: f64
+    /// Pixels that differ visibly.
+    pub off: u64
+    /// The layers those pixels belong to, with a count each.
+    pub layers: Vec<(str, u64)>
+}
+
+pub fn Painter.replay(mut p: Painter, a: Assets, scene: Scene, styles: [Style]) {
+    let order: Vec<u64> = [i for i in 0..scene.layers.len()]
+    let looks: Vec<Look> = Vec.filled(scene.layers.len(), Look {})
+    p.scene(a, scene, styles, Seat {}, order, looks)
+}
+
+/// The front-most layer at a point that is not just a bare container.
+priv fn owner(scene: Scene, x: f32, y: f32) -> str {
+    let i = scene.layers.len()
+    while i > 0 {
+        i -= 1
+        let l = scene.layers[i]
+        if x >= l.x - 2.0 && y >= l.y - 2.0 && x < l.x + l.w + 2.0 && y < l.y + l.h + 2.0 { return l.id.clone() }
+    }
+    ""
+}
+
+priv fn compare(ours: Canvas, theirs: Canvas, scene: Scene, t: u64, shot: u32) -> Mark {
+    let sum: u64 = 0
+    let off: u64 = 0
+    let blame: Map<str, u64> = Map.new()
+    for i in 0..ours.px.len() {
+        if ours.px[i] == theirs.px[i] { continue }
+        let worst: u32 = 0
+        for k in 0..3u32 {
+            let a = (ours.px[i] >> (k * 8)) & 255
+            let b = (theirs.px[i] >> (k * 8)) & 255
+            let d = if a > b { a - b } else { b - a }
+            sum += d.to_u64()
+            worst = std.num.max(worst, d)
+        }
+        if worst < VISIBLE { continue }
+        off += 1
+        let who = owner(scene, (i % ours.w).to_f32(), (i / ours.w).to_f32())
+        let seen = blame.lookup(who) ?? 0
+        blame.insert(who, seen + 1)
+    }
+    let layers: Vec<(str, u64)> = [(k.clone(), v) for (k, v) in blame.entries()]
+    layers.sort_by { a, b => b.1.cmp(a.1) }
+    Mark { t, shot, error: sum.to_f64() / (ours.px.len() * 3).to_f64(), off, layers }
+}
+
+/// Compares every distinct frame that has a reference picture.
+pub fn check_take(take: Take, assets: Assets, styles: [Style]) -> Vec<Mark> needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let judges: Vec<Judge> = []
+    for _ in 0..std.tasks.Tasks.width() { judges.push(Judge { painter: Painter.new(take.width.to_u64(), take.height.to_u64()), jobs: [], marks: [] }) }
+    let n: u64 = 0
+    let last: Option<(u32, u32)> = .None
+    for i in 0..take.frames.len() {
+        let f = take.frames[i]
+        let shot = f.shot ?? continue
+        if last == .Some((f.scene, shot)) { continue }
+        last = .Some((f.scene, shot))
+        let path = "${take.dir}/reference/$shot.png"
+        let data = std.sys.Fs.read(path) catch { _ => fail Fault { msg: "cannot read $path" } }
+        let at = n % judges.len()
+        judges[at].jobs.push((i, move data))
+        n += 1
+    }
+    if n == 0 { fail Fault { msg: "${take.dir} has no reference pictures; record it with --reference" } }
+    std.tasks.par_for_chunks_mut(mut judges, 1) { _, mut one =>
+        for (i, data) in move std.mem.take(mut one[0].jobs) {
+            let f = take.frames[i]
+            let scene = take.scenes[f.scene.to_u64()]
+            let theirs = decode_picture(data, "") catch { _ => continue }
+            one[0].painter.replay(assets, scene, styles)
+            one[0].marks.push(compare(one[0].painter.canvas, theirs, scene, f.t, f.shot ?? 0))
+        }
+    }
+    let out: Vec<Mark> = []
+    for j in move judges { for m in move j.marks { out.push(move m) } }
+    out.sort_by { a, b => a.t.cmp(b.t) }
+    out
+}
+
+/// Replay, original, and where they differ, side by side.
+pub fn side_by_side(ours: Canvas, theirs: Canvas) -> Canvas {
+    let out = Canvas.new(ours.w * 3, ours.h)
+    for y in 0..ours.h {
+        for x in 0..ours.w {
+            let a = ours.px[y * ours.w + x]
+            let b = theirs.px[y * ours.w + x]
+            let d: u32 = 0
+            for k in 0..3u32 {
+                let u = (a >> (k * 8)) & 255
+                let v = (b >> (k * 8)) & 255
+                d = std.num.max(d, if u > v { u - v } else { v - u })
+            }
+            out.px[y * out.w + x] = a
+            out.px[y * out.w + ours.w + x] = b
+            out.px[y * out.w + ours.w * 2 + x] = 0xff000000 | std.num.min(d * 3, 255) * 0x010101
+        }
+    }
+    out
+}

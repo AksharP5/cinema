@@ -1,0 +1,236 @@
+/// Turns planned frames into pixels, and pixels into a video file.
+namespace cinema
+
+/// Gives the page its frame: rounded corners that cut off everything on it, and a shadow.
+pub fn dress(mut take: Take, film: Film) {
+    if film.pad == 0.0 && film.radius == 0.0 { return }
+    let framed: Map<u32, u32> = Map.new()
+    for scene in mut take.scenes {
+        // The page paints before everything on it.
+        let page = if scene.layers.is_empty() { continue } else { scene.layers[0].id.clone() }
+        for layer in mut scene.layers {
+            if layer.id != page {
+                if layer.clip.is_empty() { layer.clip = page.clone() }
+                continue
+            }
+            if framed.lookup(layer.style) is .Some(i) {
+                layer.style = i
+                continue
+            }
+            let rules = take.sheets[layer.style.to_u64()].clone()
+            for corner in CORNERS { rules.push(Rule { p: corner.clone(), v: "${film.radius}px" }) }
+            rules.push(Rule { p: "overflow-x", v: "hidden" })
+            rules.push(Rule { p: "box-shadow", v: "0px 18px 60px rgba(0, 0, 0, 0.36), 0px 2px 10px rgba(0, 0, 0, 0.24)" })
+            let i = take.sheets.len().to_u32()
+            take.sheets.push(move rules)
+            framed.insert(layer.style, i)
+            layer.style = i
+        }
+    }
+}
+
+/// Paints one frame of the film.
+pub fn Painter.shot(mut p: Painter, a: Assets, take: Take, styles: [Style], film: Film, shot: Shot, photos: Map<u32, Picture>) {
+    let w = p.canvas.w.to_f64()
+    let h = p.canvas.h.to_f64()
+    let seat = film.seat(take)
+    let ground = premultiply(film.backdrop, 1.0) | 0xff000000
+    p.canvas.clear(ground)
+    let frame = take.frames[shot.frame]
+    let scene = Scene { layers: take.scenes[frame.scene.to_u64()].layers.clone() }
+    for one in shot.words { if scene.find(one.layer) is .Some(i) { reword(mut scene.layers[i], one.text) } }
+
+    let sheet = sheets(scene, styles)
+    let looks: Vec<Look> = Vec.with_capacity(scene.layers.len())
+    let base = if shot.heights.is_empty() { 0.0 } else { shot.heights[0] }
+    for i in 0..scene.layers.len() {
+        let z = if shot.heights.is_empty() { 0.0 } else { shot.heights[i] }
+        let lift = std.f64.clamp((z - base) / (26.0 * seat.scale), 0.0, 1.0)
+        looks.push(Look { lens: shot.pose.lens(z, w, h), lift: lift.to_f32(), height: std.f64.clamp((z - base) / (320.0 * seat.scale), 0.0, 1.0).to_f32(), sheet: sheet[i], backing: if lift > 0.0 && sheet[i] { behind(scene, styles, i) } else { Color {} } })
+    }
+    let order: Vec<u64> = if shot.heights.is_empty() { [i for i in 0..scene.layers.len()] } else { paint_order(scene, styles, shot.heights) }
+    p.swaps = [s for s in shot.swaps]
+    p.scene(a, scene, styles, seat, order, looks)
+    p.swaps = []
+
+    let all = Clip.all(p.canvas)
+    if shot.original > 0.0 && scene.layers.len() > 0 {
+        let page = box_of(scene.layers[0], styles[scene.layers[0].style.to_u64()], seat)
+        let flat = shot.pose.lens(base, w, h)
+        if photos.get_view(frame.shot ?? std.u32.MAX) is .Some(photo) { p.picture(photo, page, "fill", shot.original, flat, all) }
+        if shot.original < 1.0 {
+            let x = page.x0 + (page.x1 - page.x0) * shot.original
+            let path = svg.path_buf_new(6)
+            round_rect(mut path, x - 1.0, page.y0, x + 1.0, page.y1, [0.0, 0.0, 0.0, 0.0], false)
+            p.shape(path, flat, .Solid(0xffffffff), all)
+        }
+    }
+    if shot.names > 0.0 { p.names(a, scene, seat, looks, shot.names) }
+    if shot.pointer_fade > 0.0 { p.pointer(shot, seat, shot.pose.lens(shot.touch, w, h)) }
+    if shot.caption_fade > 0.0 { p.caption(a, film, shot) }
+}
+
+/// Puts new text in a layer. Text that was centered in its box stays centered.
+priv fn reword(mut l: Layer, text: str) {
+    if l.lines.is_empty() { return }
+    let first = l.lines[0].clone()
+    first.text = text.clone()
+    first.w = 0.0
+    l.lines = [move first]
+}
+
+/// Outlines every surface the page named, with its name.
+priv fn Painter.names(mut p: Painter, a: Assets, scene: Scene, seat: Seat, looks: [Look], fade: f32) {
+    let all = Clip.all(p.canvas)
+    let label = Style { size: 11.0, weight: 500, color: Color { r: 255, g: 255, b: 255, a: (fade * 255.0).to_u8() } }
+    let face = a.face(label) ?? return
+    let k = seat.scale
+    let line = std.f64.max(k.floor(), 1.0)
+    for i in 0..scene.layers.len() {
+        let l = scene.layers[i]
+        if i == 0 || !looks[i].sheet || !is_named(l.id) { continue }
+        let b = box_of(l, Style {}, seat)
+        let ring = svg.path_buf_new(24)
+        b.outline(mut ring, false)
+        b.grown(0.0 - line, 0.0, 0.0).outline(mut ring, true)
+        p.shape(ring, looks[i].lens, .Solid(premultiply(Color { r: 255, g: 255, b: 255, a: 120 }, fade)), all)
+        let run = a.run(face, l.id, true)
+        let wide = run.width.to_f64() * 11.0 * k + 10.0 * k
+        let tag = svg.path_buf_new(12)
+        round_rect(mut tag, b.x0, b.y0 - 17.0 * k, b.x0 + wide, b.y0, [3.0 * k, 3.0 * k, 3.0 * k, 0.0], false)
+        p.shape(tag, looks[i].lens, .Solid(premultiply(Color { r: 24, g: 26, b: 31, a: 235 }, fade)), all)
+        let at = TextLine { x: (b.x0 + 5.0 * k).to_f32(), y: (b.y0 - 15.0 * k).to_f32(), w: 0.0, h: 0.0, text: l.id.clone() }
+        p.text(a, face, at, label, Seat {}, k, looks[i].lens, all)
+    }
+}
+
+priv const ARROW: str = "M0 0 L0 17.2 L4.4 13.2 L7.3 19.8 L10.2 18.5 L7.4 12.1 L13 11.8 Z"
+
+/// The pointer, and a ring around it while the button is down.
+priv fn Painter.pointer(mut p: Painter, shot: Shot, seat: Seat, lens: Lens) {
+    let all = Clip.all(p.canvas)
+    let x = shot.x * seat.scale + seat.x
+    let y = shot.y * seat.scale + seat.y
+    if shot.press > 0.0 {
+        let r = (9.0 + 8.0 * shot.press.to_f64()) * seat.scale
+        let ring = svg.path_buf_new(24)
+        round_rect(mut ring, x - r, y - r, x + r, y + r, [r, r, r, r], false)
+        p.shape(ring, lens, .Solid(premultiply(Color { r: 255, g: 255, b: 255, a: 70 }, shot.press * shot.pointer_fade)), all)
+    }
+    let arrow = svg.path_buf_new(12)
+    svg.parse_path_d(ARROW, svg.Span { start: 0, end: ARROW.len() }, mut arrow)
+    let edge = svg.path_buf_new(64)
+    let scratch = svg.stroke_scratch_new()
+    svg.expand_stroke(arrow, svg.StrokeStyle { width: 2.6, cap: .Round, join: .Round, miter_limit: 4.0 }, 0.02, mut scratch, mut edge)
+    let k = seat.scale * (1.08 - 0.1 * shot.press.to_f64())
+    let place = lens.after(Lens { a: k, c: x, e: k, f: y })
+    p.shape(edge, place, .Solid(premultiply(Color { r: 255, g: 255, b: 255, a: 255 }, shot.pointer_fade)), all)
+    p.shape(arrow, place, .Solid(premultiply(Color { r: 12, g: 13, b: 16, a: 255 }, shot.pointer_fade)), all)
+}
+
+/// A line of words under the page.
+priv fn Painter.caption(mut p: Painter, a: Assets, film: Film, shot: Shot) {
+    let b = film.backdrop
+    let bright = b.r.to_u32() * 2 + b.g.to_u32() * 5 + b.b.to_u32() > 1020
+    let ink: u8 = if bright { 20 } else { 236 }
+    let size = std.f64.max((p.canvas.h.to_f64() / 40.0).floor(), 14.0)
+    let style = Style { size: size.to_f32(), weight: 500, color: Color { r: ink, g: ink, b: ink, a: (shot.caption_fade * 255.0).to_u8() } }
+    let face = a.face(style) ?? return
+    let wide = a.run(face, shot.caption, true).width.to_f64() * size
+    let y = if film.pad >= size * 2.4 { p.canvas.h.to_f64() - film.pad / 2.0 - size * 0.62 } else { p.canvas.h.to_f64() - size * 2.4 }
+    let line = TextLine { x: ((p.canvas.w.to_f64() - wide) / 2.0).floor().to_f32(), y: y.floor().to_f32(), w: wide.to_f32(), h: 0.0, text: shot.caption.clone() }
+    p.text(a, face, line, style, Seat {}, 1.0, Lens {}, Clip.all(p.canvas))
+}
+
+priv struct Worker { painter: Painter, out: Vec<u8>, shot: u64 }
+
+/// The browser's pictures the film shows, read ahead of time.
+pub fn load_photos(take: Take, shots: [Shot]) -> Map<u32, Picture> needs { std.sys.Fs } fails { Fault } {
+    let out: Map<u32, Picture> = Map.new()
+    for s in shots {
+        if s.original <= 0.0 { continue }
+        let n = take.frames[s.frame].shot ?? fail Fault { msg: "the film shows the original, but ${take.dir} was recorded without --reference" }
+        if out.contains(n) { continue }
+        let path = "${take.dir}/reference/$n.png"
+        let data = std.sys.Fs.read(path) catch { _ => fail Fault { msg: "cannot read $path" } }
+        out.insert(n, Picture { levels: [decode_picture(data, path)?] })
+    }
+    out
+}
+
+/// Draws every shot, in order, handing each frame's bytes to `save`. Frames are drawn in parallel
+/// and one that repeats the last is not drawn again.
+pub fn render(a: Assets, take: Take, styles: [Style], film: Film, shots: [Shot], photos: Map<u32, Picture>, save: (u64, [u8]) -> ()) needs { std.tasks.Tasks } {
+    let workers: Vec<Worker> = []
+    for _ in 0..std.tasks.Tasks.width() { workers.push(Worker { painter: Painter.new(film.width.to_u64(), film.height.to_u64()), out: [], shot: 0 }) }
+    let at: u64 = 0
+    let held: Vec<u8> = []
+    while at < shots.len() {
+        // The next distinct shots, one per worker, and which worker draws each frame.
+        let plan: Vec<u64> = []
+        let busy: u64 = 0
+        let next = at
+        while next < shots.len() {
+            let again = next > 0 && shots[next] == shots[next - 1]
+            if !again {
+                if busy == workers.len() { break }
+                workers[busy].shot = next
+                busy += 1
+            }
+            plan.push(busy)
+            next += 1
+        }
+        std.tasks.par_for_chunks_mut(mut workers[0..busy], 1) { _, mut one =>
+            one[0].painter.shot(a, take, styles, film, shots[one[0].shot], photos)
+            one[0].painter.canvas.copy_bytes(mut one[0].out)
+        }
+        for i in 0..plan.len() {
+            if plan[i] == 0 { save(at + i, held) } else { save(at + i, workers[plan[i] - 1].out) }
+        }
+        if busy > 0 { held = workers[busy - 1].out.clone() }
+        at = next
+    }
+}
+
+/// Writes the film to `out`: a video through ffmpeg, or a folder of numbered PNGs.
+pub fn save_film(a: Assets, take: Take, styles: [Style], film: Film, shots: [Shot], photos: Map<u32, Picture>, out: str) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+    let kind = std.path.extension(out) ?? ""
+    let codec: Vec<str> = match kind {
+        "mp4" | "mov" => ["-vf", "scale=out_color_matrix=bt709:out_range=tv", "-c:v", "libx264", "-preset", "medium", "-crf", "15", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-movflags", "+faststart"]
+        "webm" => ["-vf", "scale=out_color_matrix=bt709:out_range=tv", "-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-row-mt", "1", "-pix_fmt", "yuv420p"]
+        "gif" => ["-vf", "fps=25,scale='min(iw,960)':-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4"]
+        "" => {
+            std.sys.Fs.make_dir_all(out) catch { e => fail Fault { msg: "cannot create $e" } }
+            let broken: Option<Fault> = .None
+            render(a, take, styles, film, shots, photos) { i, bytes =>
+                if broken is .Some(_) { return }
+                try { save_png("$out/${pad_number(i)}.png", film, bytes)? } catch { e => broken = .Some(e) }
+            }
+            if broken is .Some(e) { fail Fault { msg: e.msg.clone() } }
+            return
+        }
+        _ => fail Fault { msg: "`.$kind` is not a kind of video Cinema writes; use .mp4, .webm, .gif or a folder" }
+    }
+    let args: Vec<str> = ["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "${film.width}x${film.height}", "-r", "${film.fps}", "-i", "-", "-an"]
+    for c in codec { args.push(c.clone()) }
+    args.push(out.clone())
+    let command = std.sys.Command { program: "ffmpeg", args: move args, cwd: "", stdout: .Null, stderr: .Capture, timeout_ns: 0 }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped()) catch { _ => fail Fault { msg: "ffmpeg is needed to write video; without it, render to a folder of PNGs" } }
+    // Once ffmpeg has given up there is nobody to draw for; its own message says why.
+    let open = true
+    render(a, take, styles, film, shots, photos) { _, bytes => if open { open = (try child.write_all(bytes)).is_ok() } }
+    child.close_stdin()
+    let done = std.sys.IoChild.close(move child) catch { e => fail Fault { msg: "ffmpeg did not finish: $e" } }
+    if done.status != .Code(0) || !open { fail Fault { msg: "ffmpeg could not write $out: ${std.text.from_utf8_lossy(done.stderr).trim()}" } }
+}
+
+priv fn save_png(path: str, film: Film, bytes: [u8]) needs { std.sys.Fs } fails { Fault } {
+    let png = image.png_encode(image.Image { w: film.width, h: film.height, pixels: bytes.to_vec() }) catch { _ => fail Fault { msg: "the picture could not be encoded" } }
+    write_file(path, png)?
+}
+
+priv fn pad_number(i: u64) -> str {
+    let out = "$i"
+    while out.len() < 5 { out = "0$out" }
+    out
+}

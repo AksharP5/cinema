@@ -1,0 +1,16 @@
+namespace cinema
+
+test "steps are read with their quotes, options and comments" {
+    let steps = read_steps("# find it\nclick search\ntype \"Offline sync\" over 900\nscroll page -300\n")?
+    assert steps.len() == 3
+    assert steps[1] is .Type { text, over } && text == "Offline sync" && over == 900.0
+    assert steps[2] is .Scroll { by, .. } && by == -300.0
+}
+
+test "a step that makes no sense is reported by line" {
+    let msg = try {
+        let _ = read_steps("wait 5\npress Hyper")?
+        ""
+    } catch { Fault { msg } => msg }
+    assert msg.contains("line 2") && msg.contains("Hyper")
+}

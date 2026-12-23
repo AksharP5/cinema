@@ -1,0 +1,136 @@
+/// The plain JSON that tools around Cinema share: every element's place and text at each moment,
+/// and nothing about how it was painted. Described in docs/interchange.md.
+namespace cinema
+
+@derive(std.Json)
+pub struct Element {
+    pub id: str
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    @std.Json(omit_empty: true) pub text: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Snap {
+    t_ms: u64
+    elements: Vec<Element>
+    @std.Json(omit_empty: true) focus: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Action { t_ms: u64, kind: str, x: f32 = 0.0, y: f32 = 0.0, @std.Json(omit_empty: true) target: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Shared {
+    version: u32
+    width: u32
+    height: u32
+    duration_ms: u64
+    frames: Vec<Snap>
+    @std.Json(omit_empty: true) events: Vec<Action> = []
+}
+
+/// The layer under everything in an imported scene. No element can be called this by accident.
+priv const GROUND: str = "//"
+
+/// Two decimals: enough for any screen, and short.
+priv fn trim(v: f32) -> f32 { (v * 100.0 + 0.5).floor() / 100.0 }
+
+/// With `all`, every layer is an element and text stays on the exact line it was drawn. Without
+/// it only layers the page named are, each with the text inside it.
+pub fn export_json(take: Take, all: bool) -> str {
+    let out = Shared { version: 1, width: take.width, height: take.height, duration_ms: take.duration, frames: [] }
+    let made: Option<(u32, Vec<Element>)> = .None
+    let last = take.frames.len() - 1
+    for i in 0..take.frames.len() {
+        let f = take.frames[i]
+        // A snapshot is needed on both sides of a change, so that holding a frame and blending
+        // toward the next one both show the right thing.
+        let begins = i == 0 || take.frames[i - 1].scene != f.scene || take.frames[i - 1].focus != f.focus
+        let ends = i == last || take.frames[i + 1].scene != f.scene || take.frames[i + 1].focus != f.focus
+        if !begins && !ends { continue }
+        let known = if made is .Some(m) { m.0 == f.scene } else { false }
+        if !known { made = .Some((f.scene, elements(take.scenes[f.scene.to_u64()], all))) }
+        let list = if made is .Some(m) { m.1.clone() } else { [] }
+        out.frames.push(Snap { t_ms: f.t, elements: move list, focus: f.focus.clone() })
+    }
+    for e in take.events { out.events.push(Action { t_ms: e.t, kind: e.kind.clone(), x: trim(e.x), y: trim(e.y), target: e.target.clone() }) }
+    "${std.json.encode(out)}\n"
+}
+
+/// The named layers of a scene with the text inside each, or every layer on its own.
+pub fn elements(scene: Scene, all: bool) -> Vec<Element> {
+    let out: Vec<Element> = []
+    let at: Map<str, u64> = Map.new()
+    for l in scene.layers {
+        if all || is_named(l.id) {
+            at.insert(l.id.clone(), out.len())
+            out.push(Element { id: l.id.clone(), x: trim(l.x), y: trim(l.y), w: trim(l.w), h: trim(l.h) })
+        }
+        if l.lines.is_empty() { continue }
+        let text = std.text.join([x.text.trim() for x in l.lines], " ")
+        let home = if all { l.id.clone() } else { l.id[..l.id.find("/") ?? l.id.len()].clone() }
+        let i = at.lookup(home) ?? continue
+        out[i].text = if out[i].text.is_empty() { text } else { "${out[i].text} $text" }
+    }
+    out
+}
+
+/// Reads the shared JSON as a take. It says nothing about looks, so elements are drawn as plain
+/// outlined boxes. `font` is a TrueType file for their text.
+pub fn import_json(text: str, font: str) -> Take fails { Fault } {
+    let file = try { std.json.decode<Shared>(text)? } catch { e => fail Fault { msg: "it is not the shared scene format: ${e.format()}" } }
+    if file.version != 1 { fail Fault { msg: "it is version ${file.version} of the shared scene format, and only version 1 is known" } }
+    if file.frames.is_empty() { fail Fault { msg: "it has no frames" } }
+    if file.width == 0 || file.height == 0 || file.width > 7680 || file.height > 4320 { fail Fault { msg: "${file.width}x${file.height} is not a usable size" } }
+    let ink = Rule { p: "color", v: "rgb(228, 231, 237)" }
+    let take = Take {
+        width: file.width, height: file.height, duration: file.duration_ms
+        tokens: [Token { name: "--ground", value: "#0d0f12" }, Token { name: "--ink", value: "#e4e7ed" }, Token { name: "--focus", value: "#5b8cff" }]
+        faces: [Face { family: "sans-serif", file: font.clone() }]
+        sheets: [
+            [Rule { p: "background-color", v: "#0d0f12" }], outline("#2c313a"), outline("#5b8cff"),
+            [ink, Rule { p: "font-family", v: "sans-serif" }, Rule { p: "font-size", v: "14px" }],
+        ]
+    }
+    let last: u64 = 0
+    for f in file.frames {
+        if f.t_ms < last { fail Fault { msg: "the frame at ${f.t_ms} ms comes after a later one" } }
+        last = f.t_ms
+        let layers: Vec<Layer> = [Layer { id: GROUND, x: 0.0, y: 0.0, w: file.width.to_f32(), h: file.height.to_f32(), style: 0 }]
+        let seen: Set<str> = Set.new()
+        for e in f.elements {
+            if e.id.is_empty() { fail Fault { msg: "the frame at ${f.t_ms} ms has an element without an id" } }
+            if e.id == GROUND || !seen.insert(e.id.clone()) { fail Fault { msg: "the frame at ${f.t_ms} ms has more than one element called `${e.id}`" } }
+            layers.push(Layer { id: e.id.clone(), parent: GROUND, x: e.x, y: e.y, w: e.w, h: e.h, style: if e.id == f.focus { 2 } else { 1 } })
+            if e.text.trim().is_empty() { continue }
+            let high: f32 = 17.0
+            let y = e.y + (e.h - high) / 2.0
+            layers.push(Layer {
+                id: "${e.id}//text", parent: e.id.clone(), clip: e.id.clone(), x: e.x, y, w: e.w, h: high, style: 3
+                lines: [TextLine { x: e.x + 12.0, y, w: std.f32.max(e.w - 24.0, 0.0), h: high, text: e.text.clone() }]
+            })
+        }
+        take.scenes.push(Scene { layers: move layers })
+        take.frames.push(Frame { t: f.t_ms, scene: (take.scenes.len() - 1).to_u32(), focus: f.focus.clone() })
+        take.duration = std.num.max(take.duration, f.t_ms)
+    }
+    for e in file.events { take.events.push(Event { t: e.t_ms, kind: e.kind.clone(), x: e.x, y: e.y, target: e.target.clone() }) }
+    take
+}
+
+priv fn outline(line: str) -> Vec<Rule> {
+    let out: Vec<Rule> = [Rule { p: "background-color", v: "#15181d" }, Rule { p: "overflow-x", v: "hidden" }]
+    for side in ["top", "right", "bottom", "left"] {
+        out.push(Rule { p: "border-$side-width", v: "1px" })
+        out.push(Rule { p: "border-$side-style", v: "solid" })
+        out.push(Rule { p: "border-$side-color", v: line.clone() })
+    }
+    for corner in CORNERS { out.push(Rule { p: corner.clone(), v: "6px" }) }
+    out
+}

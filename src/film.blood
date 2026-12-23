@@ -1,0 +1,497 @@
+/// The `.film` file: which take to show and what the camera, the theme and the words do while it
+/// plays. Reading one gives a plan with everything decided for every frame, so that frames can
+/// then be drawn in any order, on any number of threads.
+namespace cinema
+
+pub enum Command {
+    Play { to: str, speed: f64 }
+    Jump { to: str }
+    Hold { ms: f64 }
+    View { pose: ViewChange, aim: str, over: f64 }
+    Home { over: f64 }
+    Lift { layer: str, by: f64, over: f64 }
+    Theme { name: str, value: Color, over: f64 }
+    Text { layer: str, text: str, over: f64 }
+    Names { on: bool }
+    Pointer { on: bool }
+    Original { share: f64, over: f64 }
+    Caption { text: str }
+}
+
+/// The parts of a camera move the line spelled out.
+@derive(Copy)
+pub struct ViewChange {
+    pub yaw: Option<f32> = .None
+    pub pitch: Option<f32> = .None
+    pub roll: Option<f32> = .None
+    pub zoom: Option<f32> = .None
+    pub spread: Option<f32> = .None
+}
+
+pub struct Film {
+    pub take: str = ""
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps: u32 = 60
+    /// Space around the page, and the roundness of its corners.
+    pub pad: f64 = 0.0
+    pub radius: f64 = 0.0
+    pub backdrop: Color = Color { r: 9, g: 10, b: 12, a: 255 }
+    pub script: Vec<(u64, Command)> = []
+}
+
+priv fn size_of(l: Line) -> (u32, u32) fails { Fault } {
+    let word = l.word(1, "a size like 1920x1080")?
+    let parts = word.split("x")
+    if parts.len() == 2 && (try std.num.parse_u64(parts[0])).ok() is .Some(w) && (try std.num.parse_u64(parts[1])).ok() is .Some(h) {
+        // Video needs even sides.
+        if w >= 16 && h >= 16 && w <= 7680 && h <= 4320 && w % 2 == 0 && h % 2 == 0 { return (w.to_u32(), h.to_u32()) }
+    }
+    fail l.error("`$word` should be a size like 1920x1080, with even sides from 16 to 7680")
+}
+
+priv fn color_of(l: Line, i: u64) -> Color fails { Fault } {
+    let word = l.word(i, "a color")?
+    parse_color(word) ?? fail l.error("`$word` is not a color")
+}
+
+priv fn switch_of(l: Line) -> bool fails { Fault } {
+    let word = l.word(1, "`on` or `off`")?
+    if word != "on" && word != "off" { fail l.error("`${l.words[0]}` takes `on` or `off`") }
+    word == "on"
+}
+
+/// Every `--name: value;` in a CSS file, so a theme can be the app's own stylesheet.
+pub fn read_theme(css: str) -> Vec<(str, Color)> {
+    let out: Vec<(str, Color)> = []
+    for piece in css.replace("{", ";").replace("}", ";").split(";") {
+        let line = piece.trim()
+        if !line.starts_with("--") { continue }
+        let colon = line.find(":") ?? continue
+        let color = parse_color(line[colon + 1..].trim()) ?? continue
+        out.push((line[..colon].trim(), color))
+    }
+    out
+}
+
+/// Reads a film. `folder` is where its take and theme files are looked for.
+pub fn read_film(text: str, folder: str) -> Film needs { std.sys.Fs } fails { Fault } {
+    let film = Film {}
+    for l in read_lines(text)? {
+        let over = l.option("over", "milliseconds")?
+        let wait = std.f32.max(over ?? 0.0, 0.0).to_f64()
+        let command: Command = match l.words[0] {
+            "take" => {
+                film.take = std.path.join(folder, l.word(1, "a take folder")?)
+                continue
+            }
+            "size" => {
+                let (w, h) = size_of(l)?
+                film.width = w
+                film.height = h
+                continue
+            }
+            "fps" => {
+                film.fps = std.f32.clamp(l.number(1, "a frame rate")?, 1.0, 240.0).to_u32()
+                continue
+            }
+            "pad" => {
+                film.pad = std.f32.max(l.number(1, "a number of pixels")?, 0.0).to_f64()
+                continue
+            }
+            "radius" => {
+                film.radius = std.f32.max(l.number(1, "a number of pixels")?, 0.0).to_f64()
+                continue
+            }
+            "backdrop" => {
+                film.backdrop = color_of(l, 1)?
+                continue
+            }
+            "play" => .Play { to: l.word(1, "a mark, a time in ms, or `end`")?, speed: std.f32.clamp(l.option("speed", "a number")? ?? 1.0, 0.05, 50.0).to_f64() }
+            "jump" => .Jump(l.word(1, "a mark, a time in ms, or `end`")?)
+            "hold" => .Hold(std.f32.max(l.number(1, "milliseconds")?, 0.0).to_f64())
+            "view" => {
+                let aim = ""
+                for i in 1..l.words.len() { if l.words[i] == "aim" { aim = l.word(i + 1, "a layer after `aim`")? } }
+                let pose = ViewChange {
+                    yaw: l.option("yaw", "degrees")?, pitch: l.option("pitch", "degrees")?, roll: l.option("roll", "degrees")?
+                    zoom: l.option("zoom", "a number")?, spread: l.option("spread", "pixels")?
+                }
+                if pose.zoom is .Some(z) { if z <= 0.0 { fail l.error("zoom must be more than zero") } }
+                .View { pose: move pose, aim, over: if over is .None { 1200.0 } else { wait } }
+            }
+            "home" => .Home(if over is .None { 1200.0 } else { wait })
+            "lift" => .Lift { layer: l.word(1, "a layer")?, by: l.number(2, "a number of pixels")?.to_f64(), over: if over is .None { 600.0 } else { wait } }
+            "theme" => {
+                let name = l.word(1, "a CSS variable and a color, or a .css file")?
+                if !name.starts_with("--") {
+                    let css = std.sys.Fs.read_text(std.path.join(folder, name)) catch { _ => fail l.error("cannot read $name") }
+                    let found = read_theme(css)
+                    if found.is_empty() { fail l.error("$name sets no `--name: color;` variables") }
+                    for (one, value) in found { film.script.push((l.number, .Theme { name: one.clone(), value, over: wait })) }
+                    continue
+                }
+                .Theme { name, value: color_of(l, 2)?, over: wait }
+            }
+            "text" => .Text { layer: l.word(1, "a layer")?, text: l.word(2, "the new text")?, over: wait }
+            "names" => .Names(switch_of(l)?)
+            "pointer" => .Pointer(switch_of(l)?)
+            "original" => {
+                let share = l.number(1, "a share of the frame from 0 to 1")?
+                if !(share >= 0.0 && share <= 1.0) { fail l.error("`original` takes a share of the frame from 0 to 1") }
+                .Original { share: share.to_f64(), over: wait }
+            }
+            "caption" => .Caption(if l.words.len() > 1 && l.words[1] == "off" { "" } else { l.word(1, "the words to show")? })
+            other => fail l.error("`$other` is not a film command")
+        }
+        film.script.push((l.number, move command))
+    }
+    if film.take.is_empty() { fail Fault { msg: "the film never says which `take` to show" } }
+    film
+}
+
+/// The whole take, as it was, with nothing around it.
+pub fn plain_film(take: Take) -> Film {
+    Film { width: take.width, height: take.height, script: [(0, .Play { to: "end", speed: 1.0 })] }
+}
+
+/// Everything about one frame of the film.
+@derive(Eq)
+pub struct Shot {
+    pub frame: u64 = 0
+    pub pose: Pose = Pose {}
+    /// How far each layer stands in front of the page. Empty when they all lie flat.
+    pub heights: Vec<f64> = []
+    pub swaps: Vec<Swap> = []
+    pub words: Vec<Wording> = []
+    /// How much of the page, from the left, shows the browser's own pixels.
+    pub original: f64 = 0.0
+    pub names: f32 = 0.0
+    pub caption: str = ""
+    pub caption_fade: f32 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    /// The height of what the pointer is over.
+    pub touch: f64 = 0.0
+    pub pointer_fade: f32 = 0.0
+    /// 1 while the button is held, easing out after.
+    pub press: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct Swap { pub from: Color, pub to: Color }
+
+@derive(Eq)
+pub struct Wording { pub layer: str, pub text: str }
+
+/// A number on its way from one value to another.
+@derive(Copy)
+priv struct Tween { from: f64 = 0.0, to: f64 = 0.0, at: f64 = 0.0, over: f64 = 0.0 }
+
+priv fn progress(t: f64, at: f64, over: f64) -> f64 { if over <= 0.0 { if t >= at { 1.0 } else { 0.0 } } else { std.f64.clamp((t - at) / over, 0.0, 1.0) } }
+
+/// Leaves quickly and settles slowly, the way a heavy camera is moved.
+priv fn glide(u: f64) -> f64 { motion.ease_at(.Bezier { x1: 0.5, y1: 0.0, x2: 0.12, y2: 1.0 }, u.to_f32()).to_f64() }
+
+priv fn Tween.value(w: Tween, t: f64) -> f64 { w.from + (w.to - w.from) * glide(progress(t, w.at, w.over)) }
+priv fn Tween.go(w: Tween, to: f64, at: f64, over: f64) -> Tween { Tween { from: w.value(at), to, at, over } }
+
+@derive(Copy)
+priv struct Tint { from: Color, before: Color, to: Color, at: f64, over: f64 }
+priv struct Said { layer: str, text: str, at: f64, over: f64 }
+priv struct Caption { text: str, from: f64, to: f64 }
+
+priv fn moment(take: Take, word: str) -> Option<f64> {
+    if word == "end" { return .Some(take.duration.to_f64()) }
+    if take.mark(word) is .Some(t) { return .Some(t.to_f64()) }
+    let n = (try std.num.parse_f64(word)).ok()?
+    .Some(std.f64.clamp(n, 0.0, take.duration.to_f64()))
+}
+
+priv fn blend(a: Color, b: Color, t: f64) -> Color {
+    Color {
+        r: (a.r.to_f64() + (b.r.to_f64() - a.r.to_f64()) * t + 0.5).to_u8(), g: (a.g.to_f64() + (b.g.to_f64() - a.g.to_f64()) * t + 0.5).to_u8()
+        b: (a.b.to_f64() + (b.b.to_f64() - a.b.to_f64()) * t + 0.5).to_u8(), a: (a.a.to_f64() + (b.a.to_f64() - a.a.to_f64()) * t + 0.5).to_u8()
+    }
+}
+
+/// Where the page sits in the frame.
+pub fn Film.seat(film: Film, take: Take) -> Seat {
+    let w = film.width.to_f64()
+    let h = film.height.to_f64()
+    let scale = std.f64.min((w - film.pad * 2.0) / take.width.to_f64(), (h - film.pad * 2.0) / take.height.to_f64())
+    Seat { scale, x: ((w - take.width.to_f64() * scale) / 2.0 + 0.5).floor(), y: ((h - take.height.to_f64() * scale) / 2.0 + 0.5).floor() }
+}
+
+/// What a `text` line changes: the layer itself, or the first text inside it.
+priv fn text_layer(take: Take, name: str) -> Option<str> {
+    for scene in take.scenes {
+        let at = scene.find(name) ?? continue
+        if scene.layers[at].lines.len() > 0 { return .Some(name.clone()) }
+        for l in scene.layers { if l.lines.len() > 0 && l.id.starts_with("$name/") { return .Some(l.id.clone()) } }
+    }
+    .None
+}
+
+/// Fits a view of the page as it is at `now` into the frame.
+priv fn Film.fit(film: Film, take: Take, styles: [Style], seat: Seat, now: f64, pose: Pose) -> Pose {
+    let scene = take.scenes[take.frames[take.at(now.to_u64())].scene.to_u64()]
+    let stack = levels(scene, styles)
+    let top: f64 = 0.0
+    for v in stack { top = std.f64.max(top, v) }
+    let corners: Vec<(f64, f64, f64)> = []
+    for i in 0..scene.layers.len() {
+        let l = scene.layers[i]
+        for q in [(l.x, l.y), (l.x + l.w, l.y), (l.x, l.y + l.h), (l.x + l.w, l.y + l.h)] {
+            corners.push((q.0.to_f64() * seat.scale + seat.x, q.1.to_f64() * seat.scale + seat.y, (stack[i] - top / 2.0) * pose.spread))
+        }
+    }
+    let start = pose
+    start.zoom = 1.0
+    start.across = 0.0
+    start.down = 0.0
+    start.framed(corners, film.width.to_f64(), film.height.to_f64(), std.f64.max(film.pad * 0.7, film.height.to_f64() * 0.06))
+}
+
+/// Decides every frame.
+pub fn Film.plan(film: Film, take: Take, styles: [Style]) -> Vec<Shot> fails { Fault } {
+    let seat = film.seat(take)
+    // First pass: when each line happens. Only `play` and `hold` take time.
+    let clock: f64 = 0.0
+    let now: f64 = 0.0
+    // Stretches of film time, each covering some take time.
+    let reels: Vec<(f64, f64, f64, f64)> = []
+    let poses: Vec<(f64, f64, Pose)> = []
+    let pose = Pose {}
+    let lifts: Vec<(f64, str, f64, f64)> = []
+    let tints: Vec<Tint> = []
+    let said: Vec<Said> = []
+    let captions: Vec<Caption> = []
+    let names: Vec<(f64, bool)> = []
+    let pointers: Vec<(f64, bool)> = []
+    let wipes: Vec<(f64, f64, f64)> = []
+    let end: f64 = 0.0
+    for (number, command) in film.script {
+        match command {
+            .Play { to, speed } => {
+                let stop = moment(take, to) ?? fail Fault { msg: "line $number: the take has no mark called `$to`" }
+                if stop < now { fail Fault { msg: "line $number: `$to` has already passed; `jump` can go back" } }
+                let ms = (stop - now) / speed
+                reels.push((clock, ms, now, stop))
+                clock += ms
+                now = stop
+            }
+            .Jump(to) => now = moment(take, to) ?? fail Fault { msg: "line $number: the take has no mark called `$to`" }
+            .Hold(ms) => {
+                reels.push((clock, ms, now, now))
+                clock += ms
+            }
+            .View { pose: change, aim, over } => {
+                pose.yaw = (change.yaw ?? pose.yaw.to_f32()).to_f64()
+                pose.pitch = (change.pitch ?? pose.pitch.to_f32()).to_f64()
+                pose.roll = (change.roll ?? pose.roll.to_f32()).to_f64()
+                pose.zoom = (change.zoom ?? pose.zoom.to_f32()).to_f64()
+                pose.spread = (change.spread ?? pose.spread.to_f32()).to_f64() * seat.scale
+                if change.spread is .None { pose.spread /= seat.scale }
+                if !aim.is_empty() {
+                    let scene = take.scenes[take.frames[take.at(now.to_u64())].scene.to_u64()]
+                    let at = scene.find(aim) ?? fail Fault { msg: "line $number: nothing on screen at this point is called `$aim`" }
+                    let l = scene.layers[at]
+                    pose.x = (l.x + l.w / 2.0).to_f64() * seat.scale + seat.x - film.width.to_f64() / 2.0
+                    pose.y = (l.y + l.h / 2.0).to_f64() * seat.scale + seat.y - film.height.to_f64() / 2.0
+                    // Turning about a point on the page moves what stands in front of it.
+                    let stack = levels(scene, styles)
+                    let top: f64 = 0.0
+                    for v in stack { top = std.f64.max(top, v) }
+                    pose.across = 0.0
+                    pose.down = 0.0
+                    let w = film.width.to_f64()
+                    let h = film.height.to_f64()
+                    let q = pose.lens((stack[at] - top / 2.0) * pose.spread, w, h).apply(pose.x + w / 2.0, pose.y + h / 2.0)
+                    pose.across = w / 2.0 - q.0
+                    pose.down = h / 2.0 - q.1
+                } else if change.zoom is .None {
+                    pose = film.fit(take, styles, seat, now, pose)
+                }
+                poses.push((clock, over, pose))
+                end = std.f64.max(end, clock + over)
+            }
+            .Home(over) => {
+                pose = Pose {}
+                poses.push((clock, over, pose))
+                end = std.f64.max(end, clock + over)
+            }
+            .Lift { layer, by, over } => {
+                if !(for s in take.scenes { if s.find(layer) is .Some(_) { break true } } else { false }) { fail Fault { msg: "line $number: the take has no layer called `$layer`" } }
+                lifts.push((clock, layer.clone(), by * seat.scale, over))
+                end = std.f64.max(end, clock + over)
+            }
+            .Theme { name, value, over } => {
+                let from: Option<Color> = for t in take.tokens { if t.name == name { break parse_color(t.value) } } else { .None }
+                let from = from ?? fail Fault { msg: "line $number: the page has no color variable called `$name`" }
+                let before = from
+                for t in tints { if t.from == from { before = blend(t.before, t.to, progress(clock, t.at, t.over)) } }
+                tints.push(Tint { from, before, to: value, at: clock, over })
+                end = std.f64.max(end, clock + over)
+            }
+            .Text { layer, text, over } => {
+                let id = text_layer(take, layer) ?? fail Fault { msg: "line $number: the take has no text in a layer called `$layer`" }
+                said.push(Said { layer: id, text: text.clone(), at: clock, over })
+            }
+            .Names(on) => names.push((clock, on))
+            .Pointer(on) => pointers.push((clock, on))
+            .Original { share, over } => {
+                wipes.push((clock, over, share))
+                end = std.f64.max(end, clock + over)
+            }
+            .Caption(text) => {
+                if captions.len() > 0 && captions[captions.len() - 1].to < 0.0 { captions[captions.len() - 1].to = clock }
+                if !text.is_empty() { captions.push(Caption { text: text.clone(), from: clock, to: -1.0 }) }
+            }
+        }
+    }
+    // A move still under way when the script runs out gets to finish.
+    if end > clock {
+        reels.push((clock, end - clock, now, now))
+        clock = end
+    }
+    if captions.len() > 0 && captions[captions.len() - 1].to < 0.0 { captions[captions.len() - 1].to = clock + 1000.0 }
+    if reels.is_empty() { fail Fault { msg: "the film never plays or holds, so it has no length" } }
+
+    let stacks: Map<u64, Vec<f64>> = Map.new()
+    let standing: Map<str, f64> = Map.new()
+    let middle: f64 = -1.0
+    let touch: Option<f64> = .None
+    let out: Vec<Shot> = []
+    let count = (clock * film.fps.to_f64() / 1000.0 + 0.5).floor().to_u64() + 1
+    let reel: u64 = 0
+    let step = 1000.0 / film.fps.to_f64()
+    let settle = 1.0 - (0.0 - step / 90.0).exp()
+    for k in 0..count {
+        let t = std.f64.min(k.to_f64() * step, clock)
+        while reel + 1 < reels.len() && t >= reels[reel + 1].0 { reel += 1 }
+        let (from, ms, a, b) = reels[reel]
+        let when = a + (b - a) * (if ms > 0.0 { std.f64.clamp((t - from) / ms, 0.0, 1.0) } else { 1.0 })
+        let shot = Shot { frame: take.at((when + 0.01).to_u64()) }
+
+        let held = Pose {}
+        for (at, over, to) in poses {
+            if t < at { break }
+            held = held.toward(to, glide(progress(t, at, over)))
+        }
+        shot.pose = held
+
+        let scene = take.scenes[take.frames[shot.frame].scene.to_u64()]
+        let lifted: Map<str, Tween> = Map.new()
+        for (at, layer, by, over) in lifts {
+            if t < at { break }
+            lifted.insert(layer.clone(), (lifted.lookup(layer) ?? Tween {}).go(by, at, over))
+        }
+        let up = for (_, w) in lifted.entries() { if w.value(t).abs() > 0.01 { break true } } else { false }
+        if held.spread.abs() > 0.01 || up {
+            let which = take.frames[shot.frame].scene.to_u64()
+            if !stacks.contains(which) { stacks.insert(which, levels(scene, styles)) }
+            let stack = stacks.get_view(which) ?? continue
+            let top: f64 = 0.0
+            for i in 0..stack.len() { top = std.f64.max(top, stack[i]) }
+            middle = if middle < 0.0 { top / 2.0 } else { middle + (top / 2.0 - middle) * settle }
+            let index: Map<str, u64> = Map.new()
+            let raised: Vec<f64> = []
+            for i in 0..scene.layers.len() {
+                let l = scene.layers[i]
+                let above = index.lookup(l.parent)
+                let own = if lifted.lookup(l.id) is .Some(w) { w.value(t) } else { 0.0 }
+                raised.push(own + (if above is .Some(p) { raised[p] } else { 0.0 }))
+                // Something new rises out of what it belongs to instead of appearing in mid-air.
+                let level = if standing.lookup(l.id) is .Some(was) { was + (stack[i] - was) * settle } else if k > 0 && above is .Some(p) && standing.lookup(l.parent) is .Some(was) { was } else { stack[i] }
+                standing.insert(l.id.clone(), level)
+                index.insert(l.id.clone(), i)
+                shot.heights.push((level - middle) * held.spread + raised[i])
+            }
+        } else {
+            standing.clear()
+            middle = -1.0
+        }
+
+        for tint in tints {
+            if t < tint.at { break }
+            let to = blend(tint.before, tint.to, progress(t, tint.at, tint.over))
+            let known: Option<u64> = for i in 0..shot.swaps.len() { if shot.swaps[i].from == tint.from { break .Some(i) } } else { .None }
+            if known is .Some(i) { shot.swaps[i].to = to } else { shot.swaps.push(Swap { from: tint.from, to }) }
+        }
+        for one in said {
+            if t < one.at { break }
+            let letters = utf16_length(one.text)
+            let shown = (letters.to_f64() * progress(t, one.at, one.over) + 0.5).to_u64()
+            let text = utf16_slice(one.text, 0, shown)
+            shot.words.push(Wording { layer: one.layer.clone(), text })
+        }
+        let wipe = Tween {}
+        for (at, over, share) in wipes { if t >= at { wipe = wipe.go(share, at, over) } }
+        shot.original = wipe.value(t)
+        shot.names = switched(names, t, false)
+        for c in captions {
+            let fade = std.f64.min(progress(t, c.from, 240.0), 1.0 - progress(t, c.to - 160.0, 160.0))
+            if t < c.from || t >= c.to || fade <= 0.0 { continue }
+            shot.caption = c.text.clone()
+            shot.caption_fade = fade.to_f32()
+        }
+        if take.pointer_at(when) is .Some(p) {
+            shot.x = p.0
+            shot.y = p.1
+            shot.pointer_fade = switched(pointers, t, true)
+            shot.press = take.press_at(when)
+            if shot.heights.len() > 0 {
+                let under = shot.heights[0]
+                for i in 0..scene.layers.len() {
+                    let l = scene.layers[i]
+                    if l.x.to_f64() <= p.0 && l.y.to_f64() <= p.1 && (l.x + l.w).to_f64() > p.0 && (l.y + l.h).to_f64() > p.1 { under = std.f64.max(under, shot.heights[i]) }
+                }
+                touch = if touch is .Some(was) { .Some(was + (under - was) * settle) } else { .Some(under) }
+                shot.touch = touch ?? under
+            } else {
+                touch = .None
+            }
+        }
+        out.push(move shot)
+    }
+    out
+}
+
+/// How far an on-off setting has faded in at `t`.
+priv fn switched(list: [(f64, bool)], t: f64, start: bool) -> f32 {
+    let w = Tween { from: if start { 1.0 } else { 0.0 }, to: if start { 1.0 } else { 0.0 } }
+    for (at, on) in list { if t >= at { w = w.go(if on { 1.0 } else { 0.0 }, at, 260.0) } }
+    w.value(t).to_f32()
+}
+
+/// Where the pointer is at `t`, between the recorded moves.
+priv fn Take.pointer_at(take: Take, t: f64) -> Option<(f64, f64)> {
+    let last: Option<(f64, f64, f64)> = .None
+    for e in take.events {
+        if e.kind != "move" { continue }
+        let at = e.t.to_f64()
+        if at <= t {
+            last = .Some((at, e.x.to_f64(), e.y.to_f64()))
+            continue
+        }
+        let (t0, x0, y0) = last?
+        // A long gap is a pointer at rest, not a slow glide.
+        if at - t0 > 60.0 { return .Some((x0, y0)) }
+        let u = (t - t0) / (at - t0)
+        return .Some((x0 + (e.x.to_f64() - x0) * u, y0 + (e.y.to_f64() - y0) * u))
+    }
+    let (_, x, y) = last?
+    .Some((x, y))
+}
+
+priv fn Take.press_at(take: Take, t: f64) -> f32 {
+    let press: f64 = 0.0
+    for e in take.events {
+        let since = t - e.t.to_f64()
+        if since < 0.0 { break }
+        if e.kind == "down" { press = std.f64.min(since / 60.0, 1.0) }
+        if e.kind == "up" { press = std.f64.max(1.0 - since / 260.0, 0.0) }
+    }
+    press.to_f32()
+}

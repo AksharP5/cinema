@@ -1,0 +1,73 @@
+/// Files in and out: the fonts and images a take painted with, and PNG pictures.
+namespace cinema
+
+/// Loads the fonts of a take. A damaged file is reported by name.
+pub fn load_fonts(take: Take) -> Assets needs { std.sys.Fs } fails { Fault } {
+    let out = Assets { fonts: [], faces: [], pictures: Map.new() }
+    for face in take.faces {
+        let path = if face.file.starts_with("/") { face.file.clone() } else { "${take.dir}/${face.file}" }
+        let data = std.sys.Fs.read(path) catch { _ => fail Fault { msg: "cannot read the font $path" } }
+        let font = Font.parse(move data, face.weight, face.size) ?? fail Fault { msg: "$path is not a TrueType font" }
+        out.fonts.push(move font)
+        out.faces.push(face.clone())
+    }
+    out
+}
+
+/// Loads everything `take` paints with.
+pub fn load_assets(take: Take) -> Assets needs { std.sys.Fs } fails { Fault } {
+    let out = load_fonts(take)?
+    for scene in take.scenes {
+        for layer in scene.layers {
+            if layer.image.is_empty() || out.pictures.contains(layer.image) { continue }
+            let path = "${take.dir}/${layer.image}"
+            let data = std.sys.Fs.read(path) catch { _ => continue }
+            out.pictures.insert(layer.image.clone(), Picture { levels: shrink(decode_picture(data, path)?) })
+        }
+    }
+    out
+}
+
+/// Reads a PNG, JPEG, WebP or GIF.
+pub fn decode_picture(data: [u8], path: str) -> Canvas fails { Fault } {
+    let raw = image.decode(data, image.Caps.default()) catch { _ => fail Fault { msg: "cannot read the picture $path" } }
+    let c = Canvas.new(raw.w.to_u64(), raw.h.to_u64())
+    for i in 0..c.px.len() {
+        let a = raw.pixels[i * 4 + 3]
+        c.px[i] = premultiply(Color { r: raw.pixels[i * 4], g: raw.pixels[i * 4 + 1], b: raw.pixels[i * 4 + 2], a }, 1.0)
+    }
+    c
+}
+
+/// The picture followed by copies of half the size each time.
+priv fn shrink(move full: Canvas) -> Vec<Canvas> {
+    let out: Vec<Canvas> = [move full]
+    while out[out.len() - 1].w > 1 && out[out.len() - 1].h > 1 {
+        let last = out[out.len() - 1]
+        let next = Canvas.new(last.w / 2, last.h / 2)
+        for y in 0..next.h {
+            for x in 0..next.w {
+                let at = y * 2 * last.w + x * 2
+                let sum = [2u32, 2, 2, 2]
+                for px in [last.px[at], last.px[at + 1], last.px[at + last.w], last.px[at + last.w + 1]] {
+                    for k in 0..4u64 { sum[k] += (px >> (k * 8).to_u32()) & 255 }
+                }
+                next.px[y * next.w + x] = sum[0] / 4 | (sum[1] / 4) << 8 | (sum[2] / 4) << 16 | (sum[3] / 4) << 24
+            }
+        }
+        out.push(move next)
+    }
+    out
+}
+
+/// Writes the canvas into `out` as opaque R, G, B, A bytes.
+pub fn Canvas.copy_bytes(c: Canvas, mut out: Vec<u8>) {
+    if out.len() != c.px.len() * 4 { out = Vec.filled(c.px.len() * 4, 255u8) }
+    for i in 0..c.px.len() { std.bytes.store_u32_le_slice(mut out, i * 4, c.px[i] | 0xff000000) }
+}
+
+pub fn Canvas.png(c: Canvas) -> Vec<u8> fails { Fault } {
+    let pixels: Vec<u8> = []
+    c.copy_bytes(mut pixels)
+    image.png_encode(image.Image { w: c.w.to_u32(), h: c.h.to_u32(), pixels: move pixels }) catch { _ => fail Fault { msg: "the picture could not be encoded" } }
+}

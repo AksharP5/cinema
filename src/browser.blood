@@ -1,0 +1,213 @@
+/// A private Chromium, driven over a pipe. Every run gets an empty profile that is deleted
+/// afterwards and a resolver that only knows this machine, so a capture has no tabs, cookies or
+/// logins to leak and no way to reach the internet.
+namespace cinema
+
+/// Must be consumed by `Browser.close`.
+pub struct Browser {
+    priv child: std.sys.IoChild
+    priv profile: str
+    priv inbox: std.bytes.Bytes
+    priv next: u64
+    priv session: str
+    /// Messages that arrived while something else was being waited for.
+    priv kept: Vec<Message>
+}
+
+/// An answer to command `id`, or an event called `method`.
+priv struct Message { id: u64, method: str, body: Vec<u8> }
+
+/// A reply this late means the page or the browser is stuck.
+priv const PATIENCE: u64 = 30_000_000_000
+
+/// Moves the pipe Blood gives a child (stdin and stdout) to the descriptors Chromium's
+/// `--remote-debugging-pipe` reads and writes. A pipe, unlike a debugging port, is not
+/// reachable by other programs.
+priv const LAUNCH: str = "export FONTCONFIG_FILE=\"$$1\"; shift; exec \"$$0\" \"$$@\" 3<&0 4>&1 0</dev/null 1>/dev/null 2>/dev/null"
+
+/// Turns off font hinting, which bends letters to fit one machine's pixels. Chromium has no switch
+/// for it on Linux, so this goes in front of the system's font settings.
+priv const UNHINTED: str = "<?xml version=\"1.0\"?><fontconfig><include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include><match target=\"pattern\"><edit name=\"hinting\" mode=\"assign\"><bool>false</bool></edit><edit name=\"hintstyle\" mode=\"assign\"><const>hintnone</const></edit><edit name=\"rgba\" mode=\"assign\"><const>none</const></edit></match><match target=\"font\"><edit name=\"hinting\" mode=\"assign\"><bool>false</bool></edit><edit name=\"hintstyle\" mode=\"assign\"><const>hintnone</const></edit><edit name=\"rgba\" mode=\"assign\"><const>none</const></edit></match></fontconfig>"
+
+priv const CANDIDATES: [str; 6] = ["chromium", "google-chrome-stable", "google-chrome", "chromium-browser", "chrome", "microsoft-edge"]
+
+priv fn find_browser(asked: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let wanted = if asked.is_empty() { std.sys.Env.var("CINEMA_BROWSER") ?? "" } else { asked.clone() }
+    if wanted.contains("/") {
+        if std.sys.Fs.exists(wanted) ?? false { return wanted }
+        fail Fault { msg: "there is no browser at $wanted" }
+    }
+    let path = std.sys.Env.var("PATH") ?? ""
+    let names: Vec<str> = if wanted.is_empty() { [c.clone() for c in CANDIDATES] } else { [wanted.clone()] }
+    for name in names {
+        for dir in path.split(":") {
+            let full = std.path.join(dir, name)
+            if std.sys.Fs.exists(full) ?? false { return full }
+        }
+    }
+    let mac = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    if wanted.is_empty() && (std.sys.Fs.exists(mac) ?? false) { return mac }
+    fail Fault { msg: "no Chromium or Chrome found; install one or pass --browser PATH" }
+}
+
+/// Starts a headless browser showing a blank page. `hosts` may be reached besides this machine.
+pub fn Browser.open(asked: str, width: u32, height: u32, hosts: [str]) -> Browser needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    let program = find_browser(asked)?
+    let profile = std.path.join(std.sys.temp_dir(), "cinema-${std.perf.now_ns()}")
+    std.sys.Fs.make_dir_all(profile) catch { e => fail Fault { msg: "cannot create a browser profile: $e" } }
+    std.sys.Fs.write("$profile/fonts.conf", std.bytes.of_str(UNHINTED)) catch { e => fail Fault { msg: "cannot write to the browser profile: $e" } }
+    let rules = "MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1"
+    for h in hosts { rules.push(", EXCLUDE $h") }
+    let args: Vec<str> = [
+        "-c", LAUNCH.clone(), program.clone(), "$profile/fonts.conf",
+        "--headless=new", "--remote-debugging-pipe", "--user-data-dir=$profile",
+        "--host-resolver-rules=$rules", "--window-size=$width,$height",
+        "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync",
+        "--disable-background-networking", "--disable-component-update", "--disable-default-apps",
+        // Unhinted grayscale text at a fixed color space looks the same on every machine.
+        "--disable-lcd-text", "--force-color-profile=srgb", "--hide-scrollbars",
+        "--run-all-compositor-stages-before-draw", "--disable-threaded-animation", "--disable-threaded-scrolling",
+        "--disable-checker-imaging", "--disable-frame-rate-limit", "--disable-gpu-vsync", "--disable-image-animation-resync",
+        "about:blank",
+    ]
+    let command = std.sys.Command {
+        program: "/bin/sh", args: move args, cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 0
+    }
+    let options = std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(command, options) catch { e => fail Fault { msg: "cannot start $program: $e" } }
+    let b = Browser { child: move child, profile, inbox: std.bytes.Bytes.new(), next: 0, session: "", kept: [] }
+    errdefer Browser.close(move b)
+    let target = b.text("Target.createTarget", "{\"url\":\"about:blank\"}", "targetId")?
+    b.session = b.text("Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}", "sessionId")?
+    b.call("Page.enable", "{}")?
+    b.call("Emulation.setDeviceMetricsOverride", "{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":1,\"mobile\":false}")?
+    b
+}
+
+/// Stops the browser and deletes its profile.
+pub fn Browser.close(move b: Browser) needs { std.sys.Fs, std.sys.Process } {
+    let Browser { child, profile, .. } = move b
+    std.sys.IoChild.abort(move child)
+    // Chromium's helpers can still be writing as they die, so one failed removal is retried.
+    for _ in 0..20u64 {
+        if (try std.sys.Fs.remove_tree(profile)).is_ok() { return }
+    }
+}
+
+/// Sends a command without waiting, so that input can be queued before time moves.
+pub fn Browser.send(mut b: Browser, method: str, params: str) -> u64 fails { Fault } {
+    b.next += 1
+    let line = std.bytes.Bytes.new()
+    line.push_str("{\"id\":${b.next},\"method\":\"$method\",\"params\":$params")
+    if !b.session.is_empty() { line.push_str(",\"sessionId\":\"${b.session}\"") }
+    line.push_str("}")
+    line.push_byte(0)
+    b.child.write_all(line) catch { _ => fail Fault { msg: "the browser closed unexpectedly" } }
+    b.next
+}
+
+/// The next message, which ends at a NUL byte.
+priv fn Browser.message(mut b: Browser, patience: u64) -> Option<Vec<u8>> fails { Fault } {
+    let from: u64 = 0
+    let deadline = std.perf.now_ns() + patience
+    loop {
+        let end = std.bytes.find_byte(b.inbox, from, b.inbox.len(), 0)
+        if end < b.inbox.len() {
+            let out = b.inbox.view_of()[..end].to_vec()
+            b.inbox.consume(end + 1)
+            return .Some(move out)
+        }
+        from = b.inbox.len()
+        let left = deadline.saturating_sub(std.perf.now_ns())
+        if left == 0 { return .None }
+        let got = b.child.read_stdout_within(mut b.inbox, left) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None
+            _ => 0
+        }
+        if got == 0 { fail Fault { msg: "the browser closed unexpectedly" } }
+    }
+}
+
+/// Which command a message answers, or the event it announces.
+priv fn read_head(raw: [u8]) -> (u64, str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(raw)
+    (c.opt_u64("id")? ?? 0, c.str_or("method", "")?)
+}
+
+/// Waits for the answer to command `id`.
+pub fn Browser.reply(mut b: Browser, id: u64) -> Vec<u8> fails { Fault } {
+    let .Some(raw) = b.next_match(id, "", PATIENCE)? else { fail Fault { msg: "the browser stopped answering" } }
+    let refused = try { std.json.Cursor.new(raw).get_field("error")? is .Some(_) } catch { _ => true }
+    if refused {
+        let why = try { std.json.Cursor.new(raw).field("error")?.str_or("message", "")? } catch { _ => "" }
+        fail Fault { msg: "the browser refused a command: $why" }
+    }
+    raw
+}
+
+/// The first message that answers `id` or is called `method`, keeping every other one for later.
+priv fn Browser.next_match(mut b: Browser, id: u64, method: str, patience: u64) -> Option<Vec<u8>> fails { Fault } {
+    for i in 0..b.kept.len() {
+        if b.kept[i].id == id && b.kept[i].method == method { return .Some((b.kept.remove(i) catch { _ => return .None }).body) }
+    }
+    let deadline = std.perf.now_ns() + patience
+    loop {
+        let .Some(raw) = b.message(deadline.saturating_sub(std.perf.now_ns()))? else { return .None }
+        let (got, name) = read_head(raw) ?? (0u64, "")
+        if got == id && name == method { return .Some(move raw) }
+        b.kept.push(Message { id: got, method: name, body: move raw })
+    }
+}
+
+pub fn Browser.call(mut b: Browser, method: str, params: str) -> Vec<u8> fails { Fault } {
+    let id = b.send(method, params)?
+    b.reply(id)?
+}
+
+/// Calls `method` and reads one text field of its result.
+pub fn Browser.text(mut b: Browser, method: str, params: str, name: str) -> str fails { Fault } {
+    let raw = b.call(method, params)?
+    try { std.json.Cursor.new(raw).field("result")?.field(name)?.as_str()? } catch {
+        _ => fail Fault { msg: "the browser's answer to $method has no `$name`" }
+    }
+}
+
+/// Waits for an event. Answers `false` if `patience` runs out first.
+pub fn Browser.wait(mut b: Browser, method: str, patience: u64) -> bool fails { Fault } {
+    b.next_match(0, method, patience)? is .Some(_)
+}
+
+/// Takes every kept event called `method`.
+pub fn Browser.drain(mut b: Browser, method: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let rest: Vec<Message> = []
+    for n in move std.mem.take(mut b.kept) {
+        if n.method == method { out.push(move n.body) } else { rest.push(move n) }
+    }
+    b.kept = move rest
+    out
+}
+
+/// Lets `ms` of the page's own time pass, then stops it again. Timers, animations and
+/// transitions all run on this clock, so a slow machine records exactly what a fast one does.
+/// Requests to a local server finish before time moves on; answers `false` when one never does.
+pub fn Browser.advance(mut b: Browser, ms: f64, wait_for_network: bool) -> bool fails { Fault } {
+    let policy = if wait_for_network { "pauseIfNetworkFetchesPending" } else { "advance" }
+    b.call("Emulation.setVirtualTimePolicy", "{\"policy\":\"$policy\",\"budget\":$ms,\"maxVirtualTimeTaskStarvationCount\":10000}")?
+    b.wait("Emulation.virtualTimeBudgetExpired", if wait_for_network { 4_000_000_000 } else { PATIENCE })?
+}
+
+/// Runs `source`, a function expression, in a world the page's own scripts cannot see, and reads
+/// back the text it returns.
+pub fn Browser.ask(mut b: Browser, source: str) -> str fails { Fault } {
+    let frame = try { std.json.Cursor.new(b.call("Page.getFrameTree", "{}")?).field("result")?.field("frameTree")?.field("frame")?.field("id")?.as_str()? } catch {
+        Fault { msg } => fail Fault { msg }
+        _ => fail Fault { msg: "the page has no frame" }
+    }
+    let world = try { std.json.Cursor.new(b.call("Page.createIsolatedWorld", "{\"frameId\":\"$frame\",\"worldName\":\"cinema\"}")?).field("result")?.field("executionContextId")?.as_u64()? } catch {
+        Fault { msg } => fail Fault { msg }
+        _ => fail Fault { msg: "the page cannot be inspected" }
+    }
+    let raw = b.call("Runtime.evaluate", "{\"contextId\":$world,\"returnByValue\":true,\"awaitPromise\":true,\"expression\":${std.json.encode("($source)()")}}")?
+    try { std.json.Cursor.new(raw).field("result")?.field("result")?.str_or("value", "")? } catch { _ => "" }
+}

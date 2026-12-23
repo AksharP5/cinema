@@ -1,0 +1,235 @@
+/// Fonts as they travel over the web. WOFF packs each table of a TrueType font with zlib; WOFF2
+/// packs them all with Brotli, after rewriting the outlines so that they pack better. Both come
+/// back out as an ordinary TrueType file.
+namespace cinema
+
+/// WOFF2 writes these as numbers instead of names.
+priv const TAGS: str = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+
+/// No font on the web comes near this.
+priv const LARGEST: u64 = 64 << 20
+
+priv struct Table { tag: Vec<u8>, data: Vec<u8> }
+
+priv fn push_u16(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 8 & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+priv fn push_u32(mut out: Vec<u8>, v: u32) {
+    push_u16(mut out, v >> 16)
+    push_u16(mut out, v & 0xffff)
+}
+
+/// The TrueType font inside a web font. Anything else comes back as it is, and a damaged web font
+/// as nothing.
+pub fn unpack_font(move data: Vec<u8>) -> Vec<u8> {
+    if data.len() < 48 { return data }
+    let found = if data[0..4].eq(b"wOFF") { woff(data) } else if data[0..4].eq(b"wOF2") { woff2(data) } else { return data }
+    sfnt(u32_at(data, 4), found ?? return [])
+}
+
+priv fn sfnt(flavor: u32, tables: [Table]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u32(mut out, flavor)
+    push_u16(mut out, tables.len().to_u32())
+    for _ in 0..3u32 { push_u16(mut out, 0) }
+    let at = 12 + tables.len() * 16
+    for t in tables {
+        for c in t.tag { out.push(c) }
+        push_u32(mut out, 0)
+        push_u32(mut out, at.to_u32())
+        push_u32(mut out, t.data.len().to_u32())
+        at += (t.data.len() + 3) / 4 * 4
+    }
+    for t in tables {
+        out.append_move(t.data.clone())
+        while out.len() % 4 != 0 { out.push(0) }
+    }
+    out
+}
+
+priv fn woff(b: [u8]) -> Option<Vec<Table>> {
+    let out: Vec<Table> = []
+    for i in 0..u16_at(b, 12).to_u64() {
+        let entry = 44 + i * 20
+        let start = u32_at(b, entry + 4).to_u64()
+        let packed = u32_at(b, entry + 8).to_u64()
+        let size = u32_at(b, entry + 12).to_u64()
+        if start + packed > b.len() || size > LARGEST { return .None }
+        let body = b[start..start + packed]
+        let data = if packed == size { body.to_vec() } else { (try std.compress.deflate.inflate_zlib(body, std.compress.deflate.Options { max_out: size })).ok()? }
+        out.push(Table { tag: b[entry..entry + 4].to_vec(), data: move data })
+    }
+    .Some(move out)
+}
+
+/// Reads one kind of number after another from a stream.
+@derive(Copy)
+pub struct Reel { at: u64, end: u64 }
+
+priv fn Reel.u8(mut r: Reel, b: [u8]) -> u32 {
+    r.at += 1
+    if r.at > r.end { 0 } else { u8_at(b, r.at - 1) }
+}
+
+priv fn Reel.u16(mut r: Reel, b: [u8]) -> u32 { r.u8(b) << 8 | r.u8(b) }
+
+/// A count, mostly in one byte.
+pub fn Reel.count(mut r: Reel, b: [u8]) -> u32 {
+    let first = r.u8(b)
+    if first == 253 { r.u16(b) } else if first == 254 { r.u8(b) + 506 } else if first == 255 { r.u8(b) + 253 } else { first }
+}
+
+/// A length, seven bits to a byte.
+priv fn Reel.length(mut r: Reel, b: [u8]) -> u64 {
+    let v: u64 = 0
+    for _ in 0..5u32 {
+        let c = r.u8(b)
+        v = v << 7 | (c & 127).to_u64()
+        if c & 128 == 0 { break }
+    }
+    v
+}
+
+priv fn woff2(b: [u8]) -> Option<Vec<Table>> {
+    let r = Reel { at: 48, end: b.len() }
+    let names: [u8] = TAGS
+    let plan: Vec<(Vec<u8>, u64, bool)> = []
+    let total: u64 = 0
+    for _ in 0..u16_at(b, 12) {
+        let flags = r.u8(b)
+        let known = (flags & 63).to_u64()
+        let tag: Vec<u8> = []
+        for k in 0..4u64 { tag.push(if known == 63 { r.u8(b).to_u8() } else { names[known * 4 + k] }) }
+        let outline = tag.eq(b"glyf") || tag.eq(b"loca")
+        let size = r.length(b)
+        // For outlines 3 means left alone; for everything else 0 does.
+        let changed = if outline { flags >> 6 != 3 } else { flags >> 6 != 0 }
+        if changed { size = r.length(b) }
+        total += size
+        plan.push((move tag, size, changed))
+    }
+    if total > LARGEST || r.at > b.len() { return .None }
+    let packed = u32_at(b, 20).to_u64()
+    let whole = (try brotli.decompress(b[r.at..std.num.min(r.at + packed, b.len())], total)).ok()?
+    if whole.len() < total { return .None }
+
+    let out: Vec<Table> = []
+    let at: u64 = 0
+    let index: Vec<u8> = []
+    let widths: Option<(u64, u64)> = .None
+    for (tag, size, changed) in plan {
+        let body = whole[at..at + size]
+        at += size
+        if changed && tag.eq(b"loca") { continue }
+        if changed && tag.eq(b"glyf") {
+            let (shapes, places) = outlines(body)
+            index = move places
+            out.push(Table { tag: tag.clone(), data: move shapes })
+            continue
+        }
+        if changed && tag.eq(b"hmtx") {
+            widths = .Some((at - size, size))
+            continue
+        }
+        out.push(Table { tag: tag.clone(), data: body.to_vec() })
+    }
+    if index.len() > 0 {
+        // Offsets are written in full, which the header has to say.
+        for t in mut out { if t.tag.eq(b"head") && t.data.len() > 51 { t.data[51] = 1 } }
+        out.push(Table { tag: b"loca".to_vec(), data: move index })
+    }
+    if widths is .Some((from, size)) {
+        let count: u64 = 0
+        for t in out { if t.tag.eq(b"hhea") { count = u16_at(t.data, 34).to_u64() } }
+        let body = whole[from..from + size]
+        let data: Vec<u8> = []
+        for i in 0..count {
+            push_u16(mut data, u16_at(body, 1 + i * 2))
+            push_u16(mut data, 0)
+        }
+        out.push(Table { tag: b"hmtx".to_vec(), data: move data })
+    }
+    .Some(move out)
+}
+
+priv fn signed(positive: bool, v: u32) -> i32 { if positive { v.to_i32() } else { 0 - v.to_i32() } }
+
+/// How far one point is from the last, unpacked from a flag and one to four bytes.
+priv fn step(flag: u32, mut r: Reel, b: [u8]) -> (i32, i32) {
+    let f = flag & 127
+    let right = f & 1 != 0
+    let up = f >> 1 & 1 != 0
+    if f < 10 { return (0, signed(right, ((f & 14) << 7) + r.u8(b))) }
+    if f < 20 { return (signed(right, ((f - 10 & 14) << 7) + r.u8(b)), 0) }
+    if f < 84 {
+        let k = f - 20
+        let v = r.u8(b)
+        return (signed(right, 1 + (k & 48) + (v >> 4)), signed(up, 1 + ((k & 12) << 2) + (v & 15)))
+    }
+    if f < 120 {
+        let k = f - 84
+        let x = r.u8(b)
+        return (signed(right, 1 + (k / 12 << 8) + x), signed(up, 1 + (k % 12 >> 2 << 8) + r.u8(b)))
+    }
+    if f < 124 {
+        let x = r.u8(b)
+        let both = r.u8(b)
+        return (signed(right, (x << 4) + (both >> 4)), signed(up, ((both & 15) << 8) + r.u8(b)))
+    }
+    let x = r.u16(b)
+    (signed(right, x), signed(up, r.u16(b)))
+}
+
+/// Puts the rewritten outlines back into the form a TrueType file has. Returns them and where each
+/// one starts. Hinting is dropped; nothing here uses it.
+priv fn outlines(b: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let glyphs = u16_at(b, 4)
+    let reels: Vec<Reel> = []
+    let at: u64 = 36
+    for i in 0..7u64 {
+        let size = u32_at(b, 8 + i * 4).to_u64()
+        reels.push(Reel { at, end: at + size })
+        at += size
+    }
+    let shapes: Vec<u8> = []
+    let places: Vec<u8> = []
+    for _ in 0..glyphs {
+        push_u32(mut places, shapes.len().to_u32())
+        let contours = reels[0].u16(b)
+        if contours == 0 { continue }
+        push_u16(mut shapes, contours)
+        for _ in 0..4u32 { push_u16(mut shapes, 0) }
+        if contours == 0xffff {
+            loop {
+                let flags = reels[4].u16(b)
+                push_u16(mut shapes, flags)
+                let rest: u64 = 2 + (if flags & 1 != 0 { 4u64 } else { 2 }) + (if flags & 8 != 0 { 2u64 } else if flags & 64 != 0 { 4 } else if flags & 128 != 0 { 8 } else { 0 })
+                for _ in 0..rest { shapes.push(reels[4].u8(b).to_u8()) }
+                if flags & 256 != 0 { let _ = reels[3].count(b) }
+                if flags & 32 == 0 || reels[4].at > reels[4].end { break }
+            }
+        } else {
+            let points: u32 = 0
+            for _ in 0..contours {
+                points += reels[1].count(b)
+                push_u16(mut shapes, points.saturating_sub(1))
+            }
+            if points > 0xffff { return ([], []) }
+            push_u16(mut shapes, 0)
+            let steps: Vec<(i32, i32)> = []
+            for _ in 0..points {
+                let flag = reels[2].u8(b)
+                steps.push(step(flag, mut reels[3], b))
+                shapes.push(if flag & 128 == 0 { 1 } else { 0 })
+            }
+            for s in steps { push_u16(mut shapes, (s.0 & 0xffff).to_u32()) }
+            for s in steps { push_u16(mut shapes, (s.1 & 0xffff).to_u32()) }
+            let _ = reels[3].count(b)
+        }
+        while shapes.len() % 4 != 0 { shapes.push(0) }
+    }
+    push_u32(mut places, shapes.len().to_u32())
+    (move shapes, move places)
+}

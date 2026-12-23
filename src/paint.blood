@@ -1,0 +1,882 @@
+/// Draws a scene. Boxes and text are placed exactly where the browser put them, on the same whole
+/// pixels it rounds to, and only then seen through a lens. With a plain lens the result is the
+/// page; with a tilted one it is the same shapes, still sharp, somewhere in space.
+namespace cinema
+
+/// What every painter of one take shares: its fonts and pictures.
+pub struct Assets {
+    pub fonts: Vec<Font>
+    pub faces: Vec<Face>
+    pub pictures: Map<str, Picture>
+}
+
+/// An image with smaller and smaller copies, so that it does not shimmer when it shrinks.
+pub struct Picture { pub levels: Vec<Canvas> }
+
+/// A glyph drawn once and stamped wherever it is needed.
+priv struct Stamp { w: u64, h: u64, left: i64, top: i64, cover: Vec<u8> }
+
+/// A blurred box. One of its pixels covers `step` pixels of the page.
+priv struct Blur { w: u64, h: u64, x: f64, y: f64, step: f64, cover: Vec<u8> }
+
+/// Text broken into glyphs: which, and how far along the line in ems.
+pub struct Run { font: u64, glyphs: Vec<(u32, f32)>, width: f32 }
+
+/// How one layer is seen.
+@derive(Copy)
+pub struct Look {
+    pub lens: Lens = Lens {}
+    /// Strength of the shadow a lifted layer casts, and of the line around its edge.
+    pub lift: f32 = 0.0
+    /// Whether it is a surface, which shows its edges once lifted.
+    pub sheet: bool = false
+    /// The color it is given while lifted, so that what is below does not show through.
+    pub backing: Color = Color {}
+    /// How far up it is, 0 to 1. Dark surfaces catch more light the higher they are, since shadows
+    /// barely show on them.
+    pub height: f32 = 0.0
+}
+
+/// Where the page sits before any lens: enlarged by `scale`, then moved.
+@derive(Copy, Eq)
+pub struct Seat { pub scale: f64 = 1.0, pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+/// The coverage of one rounded or tilted box over the whole canvas.
+priv struct Edge { shape: Box, lens: Lens, cover: Vec<u8> }
+
+pub struct Painter {
+    pub canvas: Canvas
+    mask: Mask
+    stamps: Map<(u64, u32, u32), Stamp> = Map.new()
+    outlines: Map<(u64, u32), svg.PathBuf> = Map.new()
+    runs: Map<str, Run> = Map.new()
+    blurs: Map<str, Blur> = Map.new()
+    icons: Map<str, Icon> = Map.new()
+    curves: Vec<Vec<u8>> = []
+    /// Colors to replace wherever the page uses them.
+    pub swaps: Vec<Swap> = []
+    /// Soft clip edges already worked out, newest last.
+    clips: Vec<Edge> = []
+    /// Canvases waiting under a half-transparent group, and spare ones to reuse.
+    under: Vec<Canvas> = []
+    spare: Vec<Canvas> = []
+}
+
+pub fn Painter.new(w: u64, h: u64) -> Painter {
+    let p = Painter { canvas: Canvas.new(w, h), mask: Mask.new(w, h) }
+    for i in 0..8u32 { p.curves.push(text_curve(i.to_f32() / 7.0)) }
+    p
+}
+
+/// Chromium lightens or darkens text edges depending on how bright the text is, so that strokes
+/// look equally heavy on any background. This is the coverage it maps each coverage to.
+priv const CONTRAST: f32 = 0.2
+priv const GAMMA: f32 = 1.2
+
+priv fn text_curve(light: f32) -> Vec<u8> {
+    let src = light
+    let dst = 1.0 - src
+    let lin_src = src.pow(GAMMA)
+    let lin_dst = dst.pow(GAMMA)
+    let contrast = CONTRAST * lin_dst
+    let out: Vec<u8> = Vec.with_capacity(256)
+    for i in 0..256u32 {
+        let raw = i.to_f32() / 255.0
+        let a = raw + (1.0 - raw) * contrast * raw
+        let v = if (dst - src).abs() < 1.0 / 256.0 { a } else {
+            ((lin_src * a + lin_dst * (1.0 - a)).pow(1.0 / GAMMA) - dst) / (src - dst)
+        }
+        out.push((std.f32.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8())
+    }
+    out
+}
+
+/// Which of the curves suits a color, by its brightness in eight steps.
+priv fn curve_for(c: Color) -> u64 {
+    let light = 0.2126 * (c.r.to_f32() / 255.0).pow(GAMMA) + 0.7152 * (c.g.to_f32() / 255.0).pow(GAMMA) + 0.0722 * (c.b.to_f32() / 255.0).pow(GAMMA)
+    let v = (light.pow(1.0 / GAMMA) * 255.0 + 0.5).to_u64()
+    std.num.min(v, 255) >> 5
+}
+
+/// The face that best fits a style: same family, then slant, then nearest weight.
+pub fn Assets.face(a: Assets, s: Style) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: u32 = std.u32.MAX
+    for i in 0..a.faces.len() {
+        let f = a.faces[i]
+        let off = if f.weight > s.weight { f.weight - s.weight } else { s.weight - f.weight }
+        let cost = off + (if f.family == s.family { 0u32 } else { 10_000 }) + (if f.italic == s.italic { 0u32 } else { 2_000 }) + (if f.size > 0.0 { ((f.size - s.size).abs() * 4.0).to_u32() } else { 0 })
+        if cost < least {
+            least = cost
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Characters that only steer the ones around them.
+priv fn is_silent(c: u32) -> bool { (c >= 0x200b && c <= 0x200f) || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || c == 0xad || c == '\r' }
+
+/// Any space is as good as another.
+priv fn letter(c: u32) -> u32 { if c == 0xa0 || c == '\n' || c == '\t' { 32 } else { c } }
+
+/// What to say about characters the take uses and its fonts lack, one line per font.
+pub fn Assets.missing(a: Assets, take: Take) -> Vec<str> {
+    let out: Vec<str> = []
+    let styles = take.styles()
+    let seen: Set<str> = Set.new()
+    let told: Set<u64> = Set.new()
+    for scene in take.scenes {
+        for l in scene.layers {
+            for line in l.lines {
+                if !seen.insert("${l.style} ${line.text}") { continue }
+                let at = a.face(styles[l.style.to_u64()]) ?? continue
+                if told.contains(at) { continue }
+                for c in line.text.chars() {
+                    if is_silent(c) || a.fonts[at].glyph(letter(c)) != 0 { continue }
+                    let example = ""
+                    std.text.push_scalar(mut example, c)
+                    let _ = told.insert(at)
+                    out.push("the font ${a.faces[at].family[..a.faces[at].family.find(",") ?? a.faces[at].family.len()]} has no `$example`, and characters like it are drawn as boxes")
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Lays `text` out on a line. `joined` allows ligatures.
+pub fn Assets.run(a: Assets, face: u64, text: str, joined: bool) -> Run {
+    let f = a.fonts[face]
+    let shapes: Vec<u32> = [f.glyph(letter(c)) for c in text.chars() if !is_silent(c)]
+    f.shape(mut shapes, joined)
+    let glyphs: Vec<(u32, f32)> = []
+    let x: f32 = 0.0
+    let last: u32 = 0
+    for g in shapes {
+        if last != 0 { x += f.kern(last, g) }
+        glyphs.push((g, x))
+        x += f.advance(g)
+        last = g
+    }
+    Run { font: face, glyphs: move glyphs, width: x }
+}
+
+pub fn snap(v: f64) -> f64 { (v + 0.5).floor() }
+
+/// A layer's box after rounding to whole pixels, and its border widths and corners.
+@derive(Copy, Eq)
+pub struct Box { x0: f64, y0: f64, x1: f64, y1: f64, border: [f64; 4], radius: [f64; 4] }
+
+pub fn box_of(l: Layer, s: Style, seat: Seat) -> Box {
+    let x0 = snap(l.x.to_f64() * seat.scale + seat.x)
+    let y0 = snap(l.y.to_f64() * seat.scale + seat.y)
+    let x1 = snap((l.x + l.w).to_f64() * seat.scale + seat.x)
+    let y1 = snap((l.y + l.h).to_f64() * seat.scale + seat.y)
+    let b = Box { x0, y0, x1, y1, border: [0.0, 0.0, 0.0, 0.0], radius: [0.0, 0.0, 0.0, 0.0] }
+    let grow = seat.scale * l.scale.to_f64()
+    let short = std.f64.min(x1 - x0, y1 - y0)
+    let fit: f64 = 1.0
+    for i in 0..4u64 {
+        let width = s.border[i].to_f64() * grow
+        // Hairlines stay one whole pixel instead of blurring over two.
+        b.border[i] = if width > 0.0 && width < 1.0 { 1.0 } else { width.floor() }
+        let r = s.radius[i]
+        b.radius[i] = if r < 0.0 { 0.0 - r.to_f64() / 100.0 * short } else { r.to_f64() * grow }
+    }
+    for i in 0..4u64 {
+        let side = if i % 2 == 0 { x1 - x0 } else { y1 - y0 }
+        let sum = b.radius[i] + b.radius[(i + 1) % 4]
+        if sum > side && sum > 0.0 { fit = std.f64.min(fit, side / sum) }
+    }
+    for i in 0..4u64 { b.radius[i] = b.radius[i] * fit }
+    b
+}
+
+/// The box inside the borders.
+pub fn Box.inner(b: Box) -> Box {
+    let r = b.radius
+    let w = b.border
+    Box {
+        x0: b.x0 + w[3], y0: b.y0 + w[0], x1: b.x1 - w[1], y1: b.y1 - w[2], border: [0.0, 0.0, 0.0, 0.0]
+        radius: [
+            std.f64.max(r[0] - std.f64.max(w[0], w[3]), 0.0), std.f64.max(r[1] - std.f64.max(w[0], w[1]), 0.0),
+            std.f64.max(r[2] - std.f64.max(w[2], w[1]), 0.0), std.f64.max(r[3] - std.f64.max(w[2], w[3]), 0.0),
+        ]
+    }
+}
+
+pub fn Box.grown(b: Box, by: f64, dx: f64, dy: f64) -> Box {
+    let r = b.radius
+    for i in 0..4u64 { if r[i] > 0.0 { r[i] = std.f64.max(r[i] + by, 0.0) } }
+    Box { x0: b.x0 - by + dx, y0: b.y0 - by + dy, x1: b.x1 + by + dx, y1: b.y1 + by + dy, border: [0.0, 0.0, 0.0, 0.0], radius: r }
+}
+
+pub fn Box.outline(b: Box, mut out: svg.PathBuf, hole: bool) {
+    if b.x1 > b.x0 && b.y1 > b.y0 { round_rect(mut out, b.x0, b.y0, b.x1, b.y1, b.radius, hole) }
+}
+
+/// What the page's color `c` has become. Its transparency carries over.
+pub fn Painter.tint(p: Painter, c: Color) -> Color {
+    for s in p.swaps {
+        if s.from.r == c.r && s.from.g == c.g && s.from.b == c.b { return Color { r: s.to.r, g: s.to.g, b: s.to.b, a: ((c.a.to_u32() * s.to.a.to_u32() + 127) / 255).to_u8() } }
+    }
+    c
+}
+
+pub fn Painter.shape(mut p: Painter, path: svg.PathBuf, lens: Lens, paint: Paint, clip: Clip) {
+    p.mask.path(path, lens)
+    p.canvas.fill(mut p.mask, paint, [], clip)
+}
+
+/// Paints `scene` in the given order. `looks` holds one entry per layer.
+pub fn Painter.scene(mut p: Painter, a: Assets, scene: Scene, styles: [Style], seat: Seat, order: [u64], looks: [Look]) {
+    if p.clips.len() > 24 { p.clips.clear() }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..scene.layers.len() { index.insert(scene.layers[i].id.clone(), i) }
+    let groups: Vec<u64> = []
+    let shaded: u64 = 0
+    for n in 0..order.len() {
+        let i = order[n]
+        let l = scene.layers[i]
+        let chain = fading(scene, styles, index, i)
+        let shared: u64 = 0
+        while shared < groups.len() && shared < chain.len() && groups[shared] == chain[shared] { shared += 1 }
+        while groups.len() > shared { p.close_group(scene, styles, mut groups) }
+        while groups.len() < chain.len() {
+            groups.push(chain[groups.len()])
+            let next = p.spare.pop() catch { _ => Canvas.new(p.canvas.w, p.canvas.h) }
+            p.under.push(std.mem.replace(mut p.canvas, move next))
+        }
+        // Neighbors at one height must not cast shadows on each other, so all of theirs go first.
+        if n >= shaded && looks[i].lift > 0.0 {
+            shaded = n
+            while shaded < order.len() && looks[order[shaded]].lens == looks[i].lens {
+                let at = order[shaded]
+                if looks[at].sheet { p.hover(scene.layers[at], styles[scene.layers[at].style.to_u64()], seat, looks[at]) }
+                shaded += 1
+            }
+        }
+        let (clip, borrowed) = p.clip_of(scene, styles, index, seat, i, looks[i].lens)
+        if clip.x0 < clip.x1 && clip.y0 < clip.y1 { p.layer(a, l, styles[l.style.to_u64()], seat, looks[i], clip) }
+        if borrowed is .Some(at) { p.clips[at].cover = std.mem.take(mut clip.soft) }
+    }
+    while groups.len() > 0 { p.close_group(scene, styles, mut groups) }
+}
+
+/// The shadow under a lifted surface.
+priv fn Painter.hover(mut p: Painter, l: Layer, s: Style, seat: Seat, look: Look) {
+    let strength = (look.lift * 90.0).to_u8()
+    p.shadow(box_of(l, s, seat), Shadow { y: 14.0 * look.lift, blur: 44.0, spread: -4.0, color: Color { a: strength } }, 1.0, true, look.lens, Clip.all(p.canvas))
+}
+
+/// The half-transparent layers around layer `i` and possibly itself, outermost first.
+priv fn fading(scene: Scene, styles: [Style], index: Map<str, u64>, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = i
+    loop {
+        if styles[scene.layers[at].style.to_u64()].opacity < 1.0 { out.push(at) }
+        at = index.lookup(scene.layers[at].parent) ?? break
+    }
+    out.reverse()
+    out
+}
+
+pub fn Painter.close_group(mut p: Painter, scene: Scene, styles: [Style], mut groups: Vec<u64>) {
+    let i = groups.pop() catch { _ => return }
+    let below = p.under.pop() catch { _ => return }
+    let top = std.mem.replace(mut p.canvas, move below)
+    let alpha = (std.f32.clamp(styles[scene.layers[i].style.to_u64()].opacity, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    for k in 0..top.px.len() {
+        let v = top.px[k]
+        if v == 0 { continue }
+        p.canvas.px[k] = over(p.canvas.px[k], fade(v, alpha))
+        top.px[k] = 0
+    }
+    p.spare.push(move top)
+}
+
+/// Where layer `i` may paint: inside every ancestor that cuts off its content. The coverage may be
+/// on loan from `clips`; then the second answer says which entry to give it back to.
+pub fn Painter.clip_of(mut p: Painter, scene: Scene, styles: [Style], index: Map<str, u64>, seat: Seat, i: u64, lens: Lens) -> (Clip, Option<u64>) {
+    let clip = Clip.all(p.canvas)
+    let loan: Option<u64> = .None
+    let l = scene.layers[i]
+    let own = box_of(l, styles[l.style.to_u64()], seat)
+    let plain = lens == Lens {}
+    let name = l.clip.clone()
+    while index.lookup(name) is .Some(at) {
+        let c = scene.layers[at]
+        name = c.clip.clone()
+        let b = box_of(c, styles[c.style.to_u64()], seat).inner()
+        let r = std.f64.max(std.f64.max(b.radius[0], b.radius[1]), std.f64.max(b.radius[2], b.radius[3]))
+        let square = r == 0.0
+        if plain && square {
+            clip.x0 = std.num.max(clip.x0, std.f64.max(b.x0, 0.0).to_u64())
+            clip.y0 = std.num.max(clip.y0, std.f64.max(b.y0, 0.0).to_u64())
+            clip.x1 = std.num.min(clip.x1, std.f64.max(b.x1, 0.0).to_u64())
+            clip.y1 = std.num.min(clip.y1, std.f64.max(b.y1, 0.0).to_u64())
+            continue
+        }
+        // Most content stays clear of the edge that would cut it.
+        let inset = r * 0.3
+        if own.x0 >= b.x0 + inset && own.y0 >= b.y0 + inset && own.x1 <= b.x1 - inset && own.y1 <= b.y1 - inset { continue }
+        let known: Option<u64> = for k in 0..p.clips.len() { if p.clips[k].shape == b && p.clips[k].lens == lens { break .Some(k) } } else { .None }
+        let slot = known ?? p.clips.len()
+        if known is .None {
+            let path = svg.path_buf_new(12)
+            b.outline(mut path, false)
+            p.mask.path(path, lens)
+            p.clips.push(Edge { shape: b, lens, cover: p.mask.take_coverage() })
+        }
+        if clip.soft.len() == 0 {
+            clip.soft = std.mem.take(mut p.clips[slot].cover)
+            loan = .Some(slot)
+            continue
+        }
+        // One soft edge inside another is rare enough to work out each time.
+        let both: Vec<u8> = Vec.with_capacity(clip.soft.len())
+        for k in 0..clip.soft.len() { both.push(((clip.soft[k].to_u32() * p.clips[slot].cover[k].to_u32() + 127) / 255).to_u8()) }
+        if loan is .Some(at) { p.clips[at].cover = std.mem.take(mut clip.soft) }
+        loan = .None
+        clip.soft = move both
+    }
+    (move clip, loan)
+}
+
+pub fn Painter.layer(mut p: Painter, a: Assets, l: Layer, s: Style, seat: Seat, look: Look, clip: Clip) {
+    let b = box_of(l, s, seat)
+    let grow = seat.scale * l.scale.to_f64()
+    let i = s.shadows.len()
+    let opaque = s.fill.a == 255
+    while i > 0 {
+        i -= 1
+        let shadow = s.shadows[i]
+        if !shadow.inset { p.shadow(b, Shadow { x: shadow.x, y: shadow.y, blur: shadow.blur, spread: shadow.spread, color: p.tint(shadow.color), inset: false }, grow, opaque, look.lens, clip) }
+    }
+    if look.sheet && look.lift > 0.0 && look.backing.a > 0 {
+        let path = svg.path_buf_new(12)
+        b.outline(mut path, false)
+        p.shape(path, look.lens, .Solid(premultiply(p.tint(look.backing), look.lift)), clip)
+    }
+    if s.fill.a > 0 {
+        let path = svg.path_buf_new(12)
+        b.outline(mut path, false)
+        p.shape(path, look.lens, .Solid(premultiply(p.tint(s.fill), 1.0)), clip)
+    }
+    if s.gradient is .Some(g) {
+        let path = svg.path_buf_new(12)
+        b.outline(mut path, false)
+        p.shape(path, look.lens, ramp(Gradient { angle: g.angle, stops: [Stop { at: x.at, color: p.tint(x.color) } for x in g.stops] }, b.inner(), look.lens), clip)
+    }
+    for shadow in s.shadows {
+        if !shadow.inset { continue }
+        let inner = b.inner()
+        let cut = inner.grown(0.0 - shadow.spread.to_f64() * grow, shadow.x.to_f64() * grow, shadow.y.to_f64() * grow)
+        cut.x0 = std.f64.max(cut.x0, inner.x0)
+        cut.y0 = std.f64.max(cut.y0, inner.y0)
+        cut.x1 = std.f64.min(cut.x1, inner.x1)
+        cut.y1 = std.f64.min(cut.y1, inner.y1)
+        let path = svg.path_buf_new(24)
+        inner.outline(mut path, false)
+        cut.outline(mut path, true)
+        p.shape(path, look.lens, .Solid(premultiply(p.tint(shadow.color), 1.0)), clip)
+    }
+    let seen = p.tint(if s.fill.a == 255 { s.fill } else { look.backing })
+    if look.sheet && look.height > 0.0 && seen.a == 255 && seen.r.to_u32() + seen.g.to_u32() + seen.b.to_u32() < 330 {
+        let path = svg.path_buf_new(12)
+        b.outline(mut path, false)
+        p.shape(path, look.lens, .Solid(premultiply(Color { r: 160, g: 178, b: 255, a: (look.height * 44.0).to_u8() }, 1.0)), clip)
+    }
+    p.borders(b, s, look.lens, clip)
+    if look.lift > 0.0 && look.sheet {
+        let path = svg.path_buf_new(24)
+        b.outline(mut path, false)
+        b.grown(-1.0, 0.0, 0.0).outline(mut path, true)
+        p.shape(path, look.lens, .Solid(premultiply(Color { r: 170, g: 180, b: 200, a: (look.lift * 58.0).to_u8() }, 1.0)), clip)
+    }
+    if !l.image.is_empty() || !l.svg.is_empty() {
+        let hole = b.inner()
+        let pad = [v.to_f64() * grow for v in s.padding]
+        hole.x0 += pad[3]
+        hole.y0 += pad[0]
+        hole.x1 -= pad[1]
+        hole.y1 -= pad[2]
+        if hole.x1 <= hole.x0 || hole.y1 <= hole.y0 { return }
+        if a.pictures.get_view(l.image) is .Some(picture) { p.picture(picture, hole, s.fit, 1.0, look.lens, clip) }
+        if !l.svg.is_empty() { p.icon(l.svg, hole, s, look.lens, clip) }
+    }
+    if l.lines.len() == 0 { return }
+    let face = a.face(s) ?? return
+    for line in l.lines { p.text(a, face, line, s, seat, grow, look.lens, clip) }
+}
+
+pub fn Painter.borders(mut p: Painter, b: Box, s: Style, lens: Lens, clip: Clip) {
+    let w = b.border
+    if w[0] + w[1] + w[2] + w[3] == 0.0 { return }
+    let c = [p.tint(s.border_color[0]), p.tint(s.border_color[1]), p.tint(s.border_color[2]), p.tint(s.border_color[3])]
+    let round = b.radius[0] + b.radius[1] + b.radius[2] + b.radius[3] > 0.0
+    let same = c[0] == c[1] && c[1] == c[2] && c[2] == c[3]
+    if same && (round || w[0] * w[1] * w[2] * w[3] > 0.0) {
+        let path = svg.path_buf_new(24)
+        b.outline(mut path, false)
+        b.inner().outline(mut path, true)
+        p.shape(path, lens, .Solid(premultiply(c[0], 1.0)), clip)
+        return
+    }
+    let sides: [(f64, f64, f64, f64); 4] = [
+        (b.x0, b.y0, b.x1, b.y0 + w[0]), (b.x1 - w[1], b.y0 + w[0], b.x1, b.y1 - w[2]),
+        (b.x0, b.y1 - w[2], b.x1, b.y1), (b.x0, b.y0 + w[0], b.x0 + w[3], b.y1 - w[2]),
+    ]
+    for i in 0..4u64 {
+        if w[i] == 0.0 || c[i].a == 0 { continue }
+        let path = svg.path_buf_new(6)
+        round_rect(mut path, sides[i].0, sides[i].1, sides[i].2, sides[i].3, [0.0, 0.0, 0.0, 0.0], false)
+        p.shape(path, lens, .Solid(premultiply(c[i], 1.0)), clip)
+    }
+}
+
+priv fn mix(a: Color, b: Color, t: f32) -> u32 {
+    let pa = a.a.to_f32() * (1.0 - t)
+    let pb = b.a.to_f32() * t
+    let alpha = pa + pb
+    if alpha <= 0.0 { return 0 }
+    let one = (a.r.to_f32() * pa + b.r.to_f32() * pb) / 255.0
+    let two = (a.g.to_f32() * pa + b.g.to_f32() * pb) / 255.0
+    let three = (a.b.to_f32() * pa + b.b.to_f32() * pb) / 255.0
+    (alpha + 0.5).to_u32() << 24 | (three + 0.5).to_u32() << 16 | (two + 0.5).to_u32() << 8 | (one + 0.5).to_u32()
+}
+
+priv fn ramp(g: Gradient, b: Box, lens: Lens) -> Paint {
+    let turn = g.angle.to_f64() * std.f64.PI / 180.0
+    let w = b.x1 - b.x0
+    let h = b.y1 - b.y0
+    let length = std.f64.max((w * turn.sin()).abs() + (h * turn.cos()).abs(), 0.001)
+    let x = turn.sin() / length
+    let y = 0.0 - turn.cos() / length
+    let steps: Vec<u32> = Vec.with_capacity(512)
+    let k: u64 = 0
+    for i in 0..512u32 {
+        let t = i.to_f32() / 511.0
+        while k + 2 < g.stops.len() && t > g.stops[k + 1].at { k += 1 }
+        let from = g.stops[k]
+        let to = g.stops[std.num.min(k + 1, g.stops.len() - 1)]
+        let gap = to.at - from.at
+        steps.push(mix(from.color, to.color, if gap <= 0.0 { if t < to.at { 0.0 } else { 1.0 } } else { std.f32.clamp((t - from.at) / gap, 0.0, 1.0) }))
+    }
+    .Ramp { ramp: move steps, x, y, from: (b.x0 + b.x1) / 2.0 * x + (b.y0 + b.y1) / 2.0 * y - 0.5, back: lens.inverse() }
+}
+
+/// A box shadow. The part under the box itself is never painted, which shows when it is see-through.
+pub fn Painter.shadow(mut p: Painter, b: Box, shadow: Shadow, grow: f64, opaque: bool, lens: Lens, clip: Clip) {
+    if shadow.color.a == 0 { return }
+    let cast = b.grown(shadow.spread.to_f64() * grow, shadow.x.to_f64() * grow, shadow.y.to_f64() * grow)
+    let sigma = shadow.blur.to_f64() * grow / 2.0
+    if sigma < 0.1 {
+        let path = svg.path_buf_new(24)
+        cast.outline(mut path, false)
+        if !opaque && shadow.x == 0.0 && shadow.y == 0.0 { b.outline(mut path, true) }
+        p.shape(path, lens, .Solid(premultiply(shadow.color, 1.0)), clip)
+        return
+    }
+    let r = cast.radius
+    let key = "${cast.x1 - cast.x0} ${cast.y1 - cast.y0} ${r[0]} ${r[1]} ${r[2]} ${r[3]} $sigma ${if opaque { "" } else { "${b.x0 - cast.x0} ${b.y0 - cast.y0} ${b.radius[0]}" }}"
+    let still = lens == Lens {}
+    if still { key.push("=") }
+    if !p.blurs.contains(key) {
+        let made = blur_box(cast, b, sigma, opaque)
+        p.blurs.insert(key.clone(), if still { made.enlarged() } else { move made })
+    }
+    let soft = p.blurs.get_view(key) ?? return
+    let round = std.f64.max(std.f64.max(b.radius[0], b.radius[1]), std.f64.max(b.radius[2], b.radius[3]))
+    let cover: Option<Box> = if opaque { .Some(b.grown(0.0 - round * 0.3 - 1.0, 0.0, 0.0)) } else { .None }
+    p.canvas.stamp_blur(soft, cast.x0 + soft.x, cast.y0 + soft.y, cover, premultiply(shadow.color, 1.0), lens, clip)
+}
+
+/// Blurs a rounded box. Wide blurs hold no detail, so they are kept small and stretched.
+priv fn blur_box(cast: Box, b: Box, sigma: f64, opaque: bool) -> Blur {
+    let step = if opaque { std.f64.clamp((sigma / 3.0).floor(), 1.0, 16.0) } else { 1.0 }
+    let s = sigma / step
+    let pad = (s * 3.0).ceil() + 1.0
+    let w = ((cast.x1 - cast.x0) / step).ceil() + pad * 2.0
+    let h = ((cast.y1 - cast.y0) / step).ceil() + pad * 2.0
+    let m = Mask.new(w.to_u64(), h.to_u64())
+    let seen = Lens.move_by(pad, pad).after(Lens.scale(1.0 / step, 1.0 / step)).after(Lens.move_by(0.0 - cast.x0, 0.0 - cast.y0))
+    let path = svg.path_buf_new(12)
+    cast.outline(mut path, false)
+    m.path(path, seen)
+    let sharp = m.take_coverage()
+    let reach = pad.to_u64()
+    let kernel: Vec<f32> = [(-0.5 * (i.to_f64() / s) * (i.to_f64() / s)).exp().to_f32() for i in 0..reach]
+    let total = kernel[0]
+    for i in 1..reach { total += kernel[i] * 2.0 }
+    let half: Vec<f32> = Vec.filled(sharp.len(), 0.0f32)
+    let wide = w.to_u64()
+    let tall = h.to_u64()
+    for y in 0..tall {
+        for x in 0..wide {
+            let sum = sharp[y * wide + x].to_f32() * kernel[0]
+            for i in 1..reach {
+                if x >= i { sum += sharp[y * wide + x - i].to_f32() * kernel[i] }
+                if x + i < wide { sum += sharp[y * wide + x + i].to_f32() * kernel[i] }
+            }
+            half[y * wide + x] = sum / total
+        }
+    }
+    let cover: Vec<u8> = Vec.with_capacity(sharp.len())
+    for y in 0..tall {
+        for x in 0..wide {
+            let sum = half[y * wide + x] * kernel[0]
+            for i in 1..reach {
+                if y >= i { sum += half[(y - i) * wide + x] * kernel[i] }
+                if y + i < tall { sum += half[(y + i) * wide + x] * kernel[i] }
+            }
+            cover.push((sum / total + 0.5).to_u8())
+        }
+    }
+    if !opaque {
+        let hole = svg.path_buf_new(12)
+        b.outline(mut hole, false)
+        m.path(hole, seen)
+        let cut = m.take_coverage()
+        for i in 0..cover.len() { cover[i] = ((cover[i].to_u32() * (255 - cut[i].to_u32()) + 127) / 255).to_u8() }
+    }
+    Blur { w: wide, h: tall, x: 0.0 - pad * step, y: 0.0 - pad * step, step, cover: move cover }
+}
+
+/// The canvas pixels a rectangle on a plane can reach, inside `clip`.
+priv fn reach(x0: f64, y0: f64, x1: f64, y1: f64, lens: Lens, clip: Clip) -> (u64, u64, u64, u64) {
+    let lo: (f64, f64) = (1e9, 1e9)
+    let hi: (f64, f64) = (-1e9, -1e9)
+    for corner in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+        let q = lens.apply(corner.0, corner.1)
+        lo = (std.f64.min(lo.0, q.0), std.f64.min(lo.1, q.1))
+        hi = (std.f64.max(hi.0, q.0), std.f64.max(hi.1, q.1))
+    }
+    (
+        std.num.max(std.f64.clamp(lo.0, 0.0, 1e6).to_u64(), clip.x0), std.num.max(std.f64.clamp(lo.1, 0.0, 1e6).to_u64(), clip.y0),
+        std.num.min(std.f64.clamp(hi.0.ceil(), 0.0, 1e6).to_u64(), clip.x1), std.num.min(std.f64.clamp(hi.1.ceil(), 0.0, 1e6).to_u64(), clip.y1),
+    )
+}
+
+/// The same blur at one pixel per pixel, for a page that is not moving.
+priv fn Blur.enlarged(s: Blur) -> Blur {
+    let k = s.step.to_u64()
+    if k <= 1 { return Blur { w: s.w, h: s.h, x: s.x, y: s.y, step: s.step, cover: s.cover.clone() } }
+    let out = Blur { w: s.w * k, h: s.h * k, x: s.x, y: s.y, step: 1.0, cover: Vec.filled(s.w * k * s.h * k, 0u8) }
+    let c = Canvas.new(out.w, 1)
+    for y in 0..out.h {
+        c.clear(0)
+        c.blur_row(s, Lens.scale(1.0 / s.step, 1.0 / s.step).after(Lens.move_by(0.0, y.to_f64())), 0, 0, out.w, 0xff000000, Clip.all(c))
+        for x in 0..out.w { out.cover[y * out.w + x] = (c.px[x] >> 24).to_u8() }
+    }
+    out
+}
+
+/// One row of a blur that lines up with the canvas, eight pixels at a time.
+priv fn Canvas.press_row(mut c: Canvas, cells: [u8], at: u64, color: u32) {
+    let i: u64 = 0
+    let n = cells.len()
+    let top = std.simd.u32x8.splat(color)
+    let full = std.simd.u32x8.splat(255)
+    let shift = std.simd.u32x8.from_array([0, 8, 16, 24, 0, 8, 16, 24])
+    while i + 8 <= n {
+        let word = std.bytes.load_u64_le(cells, i)
+        if word != 0 {
+            let lo = (word & 0xffff_ffff).to_u32()
+            let hi = (word >> 32).to_u32()
+            let cover = (std.simd.u32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi]) >> shift) & full
+            let ink = fade8(top, cover)
+            let under = std.simd.u32x8.load_slice(c.px, at + i)
+            std.simd.u32x8.store_slice(std.simd.u32x8.wrapping_add(ink, fade8(under, full - (ink >> std.simd.u32x8.splat(24)))), mut c.px, at + i)
+        }
+        i += 8
+    }
+    while i < n {
+        let k = cells[i].to_u32()
+        if k != 0 { c.px[at + i] = over(c.px[at + i], fade(color, k)) }
+        i += 1
+    }
+}
+
+/// Lays a blurred box on the canvas with its corner at (`x`, `y`). `cover` is an area something
+/// opaque is about to cover, where the work would be wasted.
+priv fn Canvas.stamp_blur(mut c: Canvas, soft: Blur, x: f64, y: f64, cover: Option<Box>, color: u32, lens: Lens, clip: Clip) {
+    let (left, top, right, bottom) = reach(x, y, x + soft.w.to_f64() * soft.step, y + soft.h.to_f64() * soft.step, lens, clip)
+    if left >= right { return }
+    let back = Lens.scale(1.0 / soft.step, 1.0 / soft.step).after(Lens.move_by(0.0 - x, 0.0 - y)).after(lens.inverse())
+    let exact = lens == Lens {} && soft.step == 1.0 && x == x.floor() && y == y.floor() && clip.soft.len() == 0
+    let hidden: Vec<(f64, f64)> = []
+    if cover is .Some(b) { for q in [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)] { hidden.push(lens.apply(q.0, q.1)) } }
+    // Tilted, it fills only part of each row it reaches. Its very edge is empty anyway.
+    let whole: Vec<(f64, f64)> = []
+    if !lens.is_flat() {
+        let (w, h) = (soft.w.to_f64() * soft.step, soft.h.to_f64() * soft.step)
+        for q in [(x, y), (x + w, y), (x + w, y + h), (x, y + h)] { whole.push(lens.apply(q.0, q.1)) }
+    }
+    let (window_left, window_right) = (left, right)
+    for row in top..bottom {
+        if whole.len() > 0 {
+            let (a, b) = crossing(whole, row.to_f64(), (row + 1).to_f64())
+            left = std.num.max(a, window_left)
+            right = std.num.min(b, window_right)
+            if left >= right { continue }
+        }
+        let (from, to) = crossing(hidden, row.to_f64(), (row + 1).to_f64())
+        let from = std.num.clamp(from, left, right)
+        let to = std.num.clamp(to, from, right)
+        if exact {
+            let start = (row.to_f64() - y).to_u64() * soft.w
+            let shift = (left.to_f64() - x).to_u64()
+            if start + soft.w > soft.cover.len() { continue }
+            c.press_row(soft.cover[start + shift..start + shift + from - left], row * c.w + left, color)
+            c.press_row(soft.cover[start + shift + to - left..start + shift + right - left], row * c.w + to, color)
+            continue
+        }
+        c.blur_row(soft, back, row, left, from, color, clip)
+        c.blur_row(soft, back, row, to, right, color, clip)
+    }
+}
+
+/// The columns that lie wholly inside a convex shape for the whole height from `y0` to `y1`.
+priv fn crossing(shape: [(f64, f64)], y0: f64, y1: f64) -> (u64, u64) {
+    let lo: f64 = 0.0
+    let hi: f64 = 1e9
+    if shape.is_empty() { return (0, 0) }
+    for y in [y0, y1] {
+        let l: f64 = 1e9
+        let r: f64 = -1e9
+        for i in 0..shape.len() {
+            let a = shape[i]
+            let b = shape[(i + 1) % shape.len()]
+            if (a.1 <= y) == (b.1 <= y) { continue }
+            let x = a.0 + (b.0 - a.0) * (y - a.1) / (b.1 - a.1)
+            l = std.f64.min(l, x)
+            r = std.f64.max(r, x)
+        }
+        lo = std.f64.max(lo, l)
+        hi = std.f64.min(hi, r)
+    }
+    if hi <= lo { return (0, 0) }
+    (lo.ceil().to_u64(), std.f64.max(hi.floor(), 0.0).to_u64())
+}
+
+/// One row of a blur seen through a lens, whose inverse is `back`.
+@overflow(wrap)
+priv fn Canvas.blur_row(mut c: Canvas, soft: Blur, back: Lens, row: u64, from: u64, to: u64, color: u32, clip: Clip) {
+    let y = row.to_f64() + 0.5
+    let last = soft.w - 1
+    let end = soft.h - 1
+    let cells: [u8] = soft.cover
+    let stride = soft.w
+    let start = row * c.w
+    let col = from
+    let (su, sv) = source_at(back, from, y)
+    while col < to {
+        // Perspective bends so little over 16 pixels that a straight line does, which saves
+        // dividing for each one.
+        let stop = std.num.min(col + 16, to)
+        let (eu, ev) = source_at(back, stop, y)
+        let n = (stop - col).to_i64()
+        let du = (eu - su) / n
+        let dv = (ev - sv) / n
+        let u = su
+        let v = sv
+        for at in start + col..start + stop {
+            // Left of the image wraps around to a huge number, which the test turns away.
+            let ix = (u >> 16).to_u64()
+            let iy = (v >> 16).to_u64()
+            let fx = ((u >> 8) & 255).to_u32()
+            let fy = ((v >> 8) & 255).to_u32()
+            u += du
+            v += dv
+            if ix >= last || iy >= end { continue }
+            let i = iy * stride + ix
+            let above = cells[i].to_u32() * (256 - fx) + cells[i + 1].to_u32() * fx
+            let below = cells[i + stride].to_u32() * (256 - fx) + cells[i + stride + 1].to_u32() * fx
+            let cover = (above * (256 - fy) + below * fy + 32768) >> 16
+            if cover == 0 { continue }
+            if clip.soft.len() > 0 { cover = (cover * clip.soft[at].to_u32() + 127) / 255 }
+            c.px[at] = over(c.px[at], fade(color, cover))
+        }
+        col = stop
+        su = eu
+        sv = ev
+    }
+}
+
+/// Where the middle of a canvas pixel falls in a blur, in 65536ths of its pixels.
+priv fn source_at(back: Lens, col: u64, y: f64) -> (i64, i64) {
+    let x = col.to_f64() + 0.5
+    let k = 65536.0 / (back.g * x + back.h * y + back.i)
+    (((back.a * x + back.b * y + back.c) * k - 32768.0).to_i64(), ((back.d * x + back.e * y + back.f) * k - 32768.0).to_i64())
+}
+
+pub fn Painter.icon(mut p: Painter, markup: str, b: Box, s: Style, lens: Lens, clip: Clip) {
+    if !p.icons.contains(markup) { p.icons.insert(markup.clone(), read_icon(markup)) }
+    let icon = p.icons.get_view(markup) ?? return
+    let k = std.f64.min((b.x1 - b.x0) / icon.w, (b.y1 - b.y0) / icon.h)
+    let x = b.x0 + (b.x1 - b.x0 - icon.w * k) / 2.0 - icon.x * k
+    let y = b.y0 + (b.y1 - b.y0 - icon.h * k) / 2.0 - icon.y * k
+    let place = lens.after(Lens { a: k, c: x, e: k, f: y })
+    for shape in icon.shapes {
+        p.mask.path(shape.path, place)
+        p.mask.even_odd = shape.even_odd
+        p.canvas.fill(mut p.mask, .Solid(premultiply(p.tint(shape.color ?? s.color), shape.alpha)), [], clip)
+        p.mask.even_odd = false
+    }
+}
+
+pub fn Painter.text(mut p: Painter, a: Assets, face: u64, line: TextLine, s: Style, seat: Seat, grow: f64, lens: Lens, clip: Clip) {
+    let joined = s.spacing == 0.0
+    let key = "$face $joined ${line.text}"
+    if !p.runs.contains(key) { p.runs.insert(key.clone(), a.run(face, line.text, joined)) }
+    let run = p.runs.get_view(key) ?? return
+    let font = a.fonts[face]
+    let size = s.size.to_f64() * grow
+    let spacing = s.spacing.to_f64() * grow
+    let x = line.x.to_f64() * seat.scale + seat.x
+    let y = snap(line.y.to_f64() * seat.scale + seat.y + (font.ascent * s.size + 0.5).floor().to_f64() * grow)
+    let color = premultiply(p.tint(s.color), 1.0)
+    let curve = curve_for(p.tint(s.color))
+    let flat = lens == Lens {}
+    // A justified line shares what is left of its width between its spaces.
+    let blank = font.glyph(32)
+    let spaces: f64 = 0.0
+    if s.justified && line.w > 0.0 { for g in run.glyphs { if g.0 == blank { spaces += 1.0 } } }
+    let gap = if spaces > 0.0 { (line.w.to_f64() * seat.scale - run.width.to_f64() * size - spacing * run.glyphs.len().to_f64()) / spaces } else { 0.0 }
+    let i: f64 = 0.0
+    let pushed: f64 = 0.0
+    for g in run.glyphs {
+        let gx = x + g.1.to_f64() * size + i * spacing + pushed
+        i += 1.0
+        if g.0 == blank { pushed += gap }
+        if !flat {
+            let known = (face, g.0)
+            if !p.outlines.contains(known) { p.outlines.insert(known, font.outline(g.0)) }
+            let path = p.outlines.get_view(known) ?? continue
+            if path.cmds.is_empty() { continue }
+            p.mask.path(path, lens.after(Lens { a: size, c: gx, e: size, f: y }))
+            p.canvas.fill(mut p.mask, .Solid(color), p.curves[curve], clip)
+            continue
+        }
+        // Chromium places glyphs on quarter pixels across and whole pixels down.
+        let quarter = (gx * 4.0 + 0.5).floor()
+        let left = (quarter / 4.0).floor()
+        let part = (quarter - left * 4.0).to_u32()
+        let known = (face * 4 + part.to_u64(), g.0, (size * 64.0 + 0.5).to_u32())
+        if !p.stamps.contains(known) { p.stamps.insert(known, stamp(font.outline(g.0), size, part.to_f64() / 4.0)) }
+        let one = p.stamps.get_view(known) ?? continue
+        p.canvas.press(one, left.to_i64() + one.left, y.to_i64() + one.top, color, p.curves[curve], clip)
+    }
+    if !s.underline && !s.strike { return }
+    let thick = std.f64.max((size / 14.0 + 0.5).floor(), 1.0)
+    let end = x + (if line.w > 0.0 { line.w.to_f64() * seat.scale } else { run.width.to_f64() * size + spacing * run.glyphs.len().to_f64() })
+    let path = svg.path_buf_new(12)
+    let at = if s.strike { snap(y - size * 0.3) } else { y + std.f64.max((size / 20.0).ceil(), 1.0) }
+    round_rect(mut path, x, at, end, at + thick, [0.0, 0.0, 0.0, 0.0], false)
+    p.shape(path, lens, .Solid(color), clip)
+}
+
+priv fn stamp(path: svg.PathBuf, size: f64, shift: f64) -> Stamp {
+    let lo: (f64, f64) = (1e9, 1e9)
+    let hi: (f64, f64) = (-1e9, -1e9)
+    for cmd in path.cmds {
+        let points: [(f64, f64); 3] = match cmd {
+            .Move { x, y } => [(x, y), (x, y), (x, y)]
+            .Line { x, y } => [(x, y), (x, y), (x, y)]
+            .Quad { cx, cy, x, y } => [(cx, cy), (x, y), (x, y)]
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => [(c1x, c1y), (c2x, c2y), (x, y)]
+            .Close => continue
+        }
+        for q in points {
+            lo = (std.f64.min(lo.0, q.0), std.f64.min(lo.1, q.1))
+            hi = (std.f64.max(hi.0, q.0), std.f64.max(hi.1, q.1))
+        }
+    }
+    if hi.0 < lo.0 { return Stamp { w: 0, h: 0, left: 0, top: 0, cover: [] } }
+    let left = (lo.0 * size + shift).floor()
+    let top = (lo.1 * size).floor()
+    let w = ((hi.0 * size + shift).ceil() - left).to_u64() + 1
+    let h = ((hi.1 * size).ceil() - top).to_u64() + 1
+    let m = Mask.new(w, h)
+    m.path(path, Lens { a: size, c: shift - left, e: size, f: 0.0 - top })
+    Stamp { w, h, left: left.to_i64(), top: top.to_i64(), cover: m.take_coverage() }
+}
+
+priv fn Canvas.press(mut c: Canvas, g: Stamp, x: i64, y: i64, color: u32, curve: [u8], clip: Clip) {
+    for row in 0..g.h {
+        let at = y + row.to_i64()
+        if at < clip.y0.to_i64() || at >= clip.y1.to_i64() { continue }
+        for col in 0..g.w {
+            let cover = g.cover[row * g.w + col]
+            if cover == 0 { continue }
+            let to = x + col.to_i64()
+            if to < clip.x0.to_i64() || to >= clip.x1.to_i64() { continue }
+            let i = at.to_u64() * c.w + to.to_u64()
+            let k = curve[cover.to_u64()].to_u32()
+            if clip.soft.len() > 0 { k = (k * clip.soft[i].to_u32() + 127) / 255 }
+            c.px[i] = over(c.px[i], fade(color, k))
+        }
+    }
+}
+
+/// An image, sampled between its nearest two pixels each way from the copy closest in size. Only
+/// the first `share` of its width is shown.
+pub fn Painter.picture(mut p: Painter, picture: Picture, b: Box, fit: str, share: f64, lens: Lens, clip: Clip) {
+    // `whole` is where all of the picture would go; what sticks out of `b` is not seen.
+    let whole: (f64, f64, f64, f64) = (b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0)
+    let b = b
+    if fit != "fill" && fit != "" {
+        let (w, h) = (picture.levels[0].w.to_f64(), picture.levels[0].h.to_f64())
+        let k = if fit == "cover" { std.f64.max(whole.2 / w, whole.3 / h) } else { std.f64.min(whole.2 / w, whole.3 / h) }
+        whole = (b.x0 + (whole.2 - w * k) / 2.0, b.y0 + (whole.3 - h * k) / 2.0, w * k, h * k)
+        b.x0 = std.f64.max(b.x0, whole.0)
+        b.y0 = std.f64.max(b.y0, whole.1)
+        b.x1 = std.f64.min(b.x1, whole.0 + whole.2)
+        b.y1 = std.f64.min(b.y1, whole.1 + whole.3)
+    }
+    let path = svg.path_buf_new(12)
+    let r = b.radius
+    let cut = Box { x0: b.x0, y0: b.y0, x1: b.x0 + (b.x1 - b.x0) * share, y1: b.y1, border: b.border, radius: if share < 1.0 { [r[0], 0.0, 0.0, r[3]] } else { r } }
+    cut.outline(mut path, false)
+    p.mask.path(path, lens)
+    let cover = p.mask.take_coverage()
+    let (left, top, right, bottom) = reach(cut.x0, cut.y0, cut.x1, cut.y1, lens, clip)
+    let back = lens.inverse()
+    let sx = 1.0 / whole.2
+    let sy = 1.0 / whole.3
+    let near = lens.apply(whole.0, whole.1)
+    let far = lens.apply(whole.0 + whole.2, whole.1 + whole.3)
+    let shown = std.f64.max((far.0 - near.0).abs(), 1.0)
+    let level: u64 = 0
+    while level + 1 < picture.levels.len() && picture.levels[level + 1].w.to_f64() >= shown { level += 1 }
+    let source = picture.levels[level]
+    for row in top..bottom {
+        for col in left..right {
+            let at = row * p.canvas.w + col
+            let k = cover[at].to_u32()
+            if clip.soft.len() > 0 { k = (k * clip.soft[at].to_u32() + 127) / 255 }
+            if k == 0 { continue }
+            let (u, v) = back.apply(col.to_f64() + 0.5, row.to_f64() + 0.5)
+            let color = source.sample((u - whole.0) * sx * source.w.to_f64() - 0.5, (v - whole.1) * sy * source.h.to_f64() - 0.5)
+            p.canvas.px[at] = over(p.canvas.px[at], fade(color, k))
+        }
+    }
+}
+
+@inline
+pub fn Canvas.sample(c: Canvas, u: f64, v: f64) -> u32 {
+    let x = std.f64.clamp(u, 0.0, (c.w - 1).to_f64())
+    let y = std.f64.clamp(v, 0.0, (c.h - 1).to_f64())
+    let x0 = x.to_u64()
+    let y0 = y.to_u64()
+    let x1 = std.num.min(x0 + 1, c.w - 1)
+    let y1 = std.num.min(y0 + 1, c.h - 1)
+    let fx = ((x - x0.to_f64()) * 255.0 + 0.5).to_u32()
+    let fy = ((y - y0.to_f64()) * 255.0 + 0.5).to_u32()
+    let above = fade(c.px[y0 * c.w + x0], 255 - fx) + fade(c.px[y0 * c.w + x1], fx)
+    let below = fade(c.px[y1 * c.w + x0], 255 - fx) + fade(c.px[y1 * c.w + x1], fx)
+    fade(above, 255 - fy) + fade(below, fy)
+}

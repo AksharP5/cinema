@@ -1,0 +1,56 @@
+/// The `.steps` file: what the driver does to the page, in order.
+namespace cinema
+
+pub enum Step {
+    Wait { ms: f32 }
+    Move { target: str, over: Option<f32> }
+    Click { target: str, over: Option<f32> }
+    Type { text: str, over: f32 }
+    Press { key: str }
+    Scroll { target: str, by: f32, over: f32 }
+    Mark { name: str }
+}
+
+/// Keys `press` knows, with the code and key number the browser expects.
+priv const KEYS: [(str, str, u32); 12] = [
+    ("Enter", "Enter", 13), ("Escape", "Escape", 27), ("Tab", "Tab", 9), ("Backspace", "Backspace", 8),
+    ("Delete", "Delete", 46), ("Space", "Space", 32), ("ArrowUp", "ArrowUp", 38), ("ArrowDown", "ArrowDown", 40),
+    ("ArrowLeft", "ArrowLeft", 37), ("ArrowRight", "ArrowRight", 39), ("Home", "Home", 36), ("End", "End", 35),
+]
+
+/// The parameters of a key press, or `.None` for a key `press` does not know.
+pub fn key_params(name: str) -> Option<str> {
+    for k in KEYS {
+        if k.0 != name { continue }
+        let text = if name == "Enter" { ",\"text\":\"\\r\"" } else if name == "Space" { ",\"text\":\" \"" } else { "" }
+        let key = if name == "Space" { " " } else { name }
+        return .Some("\"key\":\"$key\",\"code\":\"${k.1}\",\"windowsVirtualKeyCode\":${k.2}$text")
+    }
+    .None
+}
+
+pub fn read_steps(text: str) -> Vec<Step> fails { Fault } {
+    let out: Vec<Step> = []
+    for l in read_lines(text)? {
+        let step: Step = match l.words[0] {
+            "wait" => .Wait(l.number(1, "a number of milliseconds")?)
+            "move" => .Move { target: l.word(1, "a target")?, over: l.option("over", "milliseconds")? }
+            "click" => .Click { target: l.word(1, "a target")?, over: l.option("over", "milliseconds")? }
+            "type" => {
+                let text = l.word(1, "the text")?
+                let pace = text.len().to_f32() * 90.0
+                .Type { text, over: l.option("over", "milliseconds")? ?? pace }
+            }
+            "press" => {
+                let key = l.word(1, "a key")?
+                if key_params(key) is .None { fail l.error("`$key` is not a key `press` knows") }
+                .Press(key)
+            }
+            "scroll" => .Scroll { target: l.word(1, "a target")?, by: l.number(2, "a number of pixels")?, over: l.option("over", "milliseconds")? ?? 400.0 }
+            "mark" => .Mark(l.word(1, "a name")?)
+            other => fail l.error("`$other` is not a step (wait, move, click, type, press, scroll, mark)")
+        }
+        out.push(move step)
+    }
+    out
+}

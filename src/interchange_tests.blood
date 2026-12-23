@@ -1,0 +1,43 @@
+namespace cinema
+
+test "the shared format is read as it is written down, and extensions are ignored" {
+    let text = "{\"version\":1,\"width\":1440,\"height\":900,\"durationMs\":12000,\"theme\":{\"dark\":true},\"frames\":[{\"tMs\":0,\"zoom\":2,\"elements\":[{\"id\":\"search\",\"x\":40,\"y\":60,\"w\":300,\"h\":44,\"text\":\"Search\",\"role\":\"textbox\"}],\"focus\":\"search\"}]}"
+    let take = import_json(text, "/font.ttf")?
+    assert take.duration == 12000 && take.frames[0].focus == "search"
+    let scene = take.scenes[0]
+    assert scene.find("search") is .Some(i) && scene.layers[i].x == 40.0 && scene.layers[i].h == 44.0
+    let list = elements(scene, false)
+    assert list[0].id == "search" && list[0].text == "Search"
+}
+
+test "what is exported can be read back with the same places, words and focus" {
+    let first = "{\"version\":1,\"width\":200,\"height\":100,\"durationMs\":40,\"frames\":[{\"tMs\":0,\"elements\":[{\"id\":\"issue\",\"x\":4.25,\"y\":6,\"w\":90,\"h\":20,\"text\":\"Offline sync\"}]},{\"tMs\":40,\"elements\":[{\"id\":\"issue\",\"x\":14,\"y\":6,\"w\":90,\"h\":20,\"text\":\"Fixed\"}],\"focus\":\"issue\"}]}"
+    let sent = export_json(import_json(first, "")?, false)
+    let back = import_json(sent, "")?
+    assert back.frames.len() == 2 && back.frames[1].t == 40 && back.frames[1].focus == "issue"
+    let (a, b) = (elements(back.scenes[0], false), elements(back.scenes[1], false))
+    assert a[a.len() - 1].x == 4.25 && a[a.len() - 1].text == "Offline sync"
+    assert b[b.len() - 1].x == 14.0 && b[b.len() - 1].text == "Fixed"
+}
+
+test "frames out of order are refused by time" {
+    let msg = try {
+        let _ = import_json("{\"version\":1,\"width\":9,\"height\":9,\"durationMs\":9,\"frames\":[{\"tMs\":8,\"elements\":[]},{\"tMs\":3,\"elements\":[]}]}", "")?
+        ""
+    } catch { Fault { msg } => msg }
+    assert msg.contains("3 ms")
+}
+
+/// The import adds a layer of its own under everything, which must not be mistaken for the page's.
+test "an element may be called page" {
+    let take = import_json("{\"version\":1,\"width\":90,\"height\":60,\"durationMs\":9,\"frames\":[{\"tMs\":0,\"elements\":[{\"id\":\"page\",\"x\":0,\"y\":0,\"w\":90,\"h\":60}]}]}", "")?
+    for l in take.scenes[0].layers { assert l.parent != l.id && l.clip != l.id }
+}
+
+test "two elements with one id are refused" {
+    let msg = try {
+        let _ = import_json("{\"version\":1,\"width\":9,\"height\":9,\"durationMs\":9,\"frames\":[{\"tMs\":0,\"elements\":[{\"id\":\"a\",\"x\":0,\"y\":0,\"w\":1,\"h\":1},{\"id\":\"a\",\"x\":2,\"y\":0,\"w\":1,\"h\":1}]}]}", "")?
+        ""
+    } catch { Fault { msg } => msg }
+    assert msg.contains("`a`")
+}

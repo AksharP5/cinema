@@ -1,0 +1,377 @@
+/// TrueType fonts: which glyph draws a character, how far it advances, how pairs are kerned, and
+/// the outline itself. A damaged font reads as zeros rather than failing.
+namespace cinema
+
+pub struct Font {
+    data: Vec<u8>
+    pub per_em: f32
+    pub ascent: f32
+    pub descent: f32
+    glyphs: u32
+    metrics: u32
+    long_loca: bool
+    cmap: u64
+    glyf: u64
+    loca: u64
+    hmtx: u64
+    /// Where the pair-kerning subtables start, by lookup.
+    pairs: Vec<Vec<u64>>
+    /// Substitutions that are always on, and where the list all of them are in starts.
+    swaps: Vec<Substitution>
+    lookups: u64
+    /// Set when one file holds many weights and the one wanted is not the one stored in full.
+    variation: Option<Variation>
+    /// How kerning changes with the weight.
+    nudges: u64
+}
+
+priv fn u8_at(b: [u8], at: u64) -> u32 { if at < b.len() { b[at].to_u32() } else { 0 } }
+
+priv fn u16_at(b: [u8], at: u64) -> u32 {
+    if at + 2 > b.len() { return 0 }
+    b[at].to_u32() << 8 | b[at + 1].to_u32()
+}
+
+priv fn i16_at(b: [u8], at: u64) -> i32 {
+    let v = u16_at(b, at).to_i32()
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+priv fn fraction_at(b: [u8], at: u64) -> f64 { i16_at(b, at).to_f64() / 16384.0 }
+
+priv fn u32_at(b: [u8], at: u64) -> u32 { u16_at(b, at) << 16 | u16_at(b, at + 2) }
+
+/// Where the table called `tag` starts, or 0.
+priv fn table(b: [u8], base: u64, tag: str) -> u64 {
+    let want: [u8] = tag
+    for i in 0..u16_at(b, base + 4).to_u64() {
+        let at = base + 12 + i * 16
+        if at + 16 <= b.len() && b[at..at + 4].eq(want) { return u32_at(b, at + 8).to_u64() }
+    }
+    0
+}
+
+/// Reads a font. `weight` and `size` matter only to a variable font.
+pub fn Font.parse(move data: Vec<u8>, weight: u32, size: f32) -> Option<Font> {
+    let b: [u8] = data
+    let base: u64 = if b.len() > 16 && b[0..4].eq(b"ttcf") { u32_at(b, 12).to_u64() } else { 0 }
+    let head = table(b, base, "head")
+    let hhea = table(b, base, "hhea")
+    let maxp = table(b, base, "maxp")
+    let cmap = table(b, base, "cmap")
+    let glyf = table(b, base, "glyf")
+    if head == 0 || hhea == 0 || cmap == 0 || glyf == 0 || u16_at(b, head + 18) == 0 { return .None }
+    let ascent = i16_at(b, hhea + 4)
+    let descent = 0 - i16_at(b, hhea + 6)
+    // Browsers prefer the typographic metrics when the font asks for them.
+    let os2 = table(b, base, "OS/2")
+    if os2 != 0 && u16_at(b, os2 + 62) & 128 != 0 {
+        ascent = i16_at(b, os2 + 68)
+        descent = 0 - i16_at(b, os2 + 70)
+    }
+    // The best Unicode map: the one covering the most characters.
+    let best: u64 = 0
+    for i in 0..u16_at(b, cmap + 2).to_u64() {
+        let at = cmap + u32_at(b, cmap + 4 + i * 8 + 4).to_u64()
+        let format = u16_at(b, at)
+        if format == 12 || (format == 4 && best == 0) { best = at }
+    }
+    let pairs = kerning_tables(b, table(b, base, "GPOS"))
+    let gsub = table(b, base, "GSUB")
+    let swaps = substitutions(b, gsub)
+    let lookups = if gsub == 0 { 0u64 } else { gsub + u16_at(b, gsub + 8).to_u64() }
+    let per_em = u16_at(b, head + 18).to_f32()
+    let glyphs = u16_at(b, maxp + 4)
+    let metrics = u16_at(b, hhea + 34)
+    let long_loca = u16_at(b, head + 50) != 0
+    let loca = table(b, base, "loca")
+    let hmtx = table(b, base, "hmtx")
+    let variation = read_variation(b, base, weight.to_f64(), size.to_f64())
+    let gdef = table(b, base, "GDEF")
+    let nudges = if gdef != 0 && u16_at(b, gdef + 2) >= 3 && u32_at(b, gdef + 14) != 0 { gdef + u32_at(b, gdef + 14).to_u64() } else { 0 }
+    .Some(Font {
+        data: move data, per_em, ascent: ascent.to_f32() / per_em, descent: descent.to_f32() / per_em
+        glyphs, metrics, long_loca, cmap: best, glyf, loca, hmtx, pairs: move pairs, swaps: move swaps, lookups, variation: move variation, nudges
+    })
+}
+
+/// The glyph for a character, or 0 when the font has none.
+pub fn Font.glyph(f: Font, c: u32) -> u32 {
+    let b: [u8] = f.data
+    let at = f.cmap
+    if u16_at(b, at) == 12 {
+        let lo: u64 = 0
+        let hi = u32_at(b, at + 12).to_u64()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let g = at + 16 + mid * 12
+            if c > u32_at(b, g + 4) { lo = mid + 1 } else if c < u32_at(b, g) { hi = mid } else { return u32_at(b, g + 8) + c - u32_at(b, g) }
+        }
+        return 0
+    }
+    if c > 0xffff { return 0 }
+    let segments = u16_at(b, at + 6).to_u64() / 2
+    for i in 0..segments {
+        let last = u16_at(b, at + 14 + i * 2)
+        if c > last { continue }
+        let first = u16_at(b, at + 16 + (segments + i) * 2)
+        if c < first { return 0 }
+        let delta = u16_at(b, at + 16 + (segments * 2 + i) * 2)
+        let slot = at + 16 + (segments * 3 + i) * 2
+        let offset = u16_at(b, slot)
+        if offset == 0 { return (c + delta) & 0xffff }
+        let g = u16_at(b, slot + offset.to_u64() + (c - first).to_u64() * 2)
+        return if g == 0 { 0 } else { (g + delta) & 0xffff }
+    }
+    0
+}
+
+/// How far a glyph moves the pen, in ems.
+pub fn Font.advance(f: Font, glyph: u32) -> f32 {
+    let i = std.num.min(glyph, f.metrics.saturating_sub(1)).to_u64()
+    let extra = if f.variation is .Some(v) { v.widen(f.data, glyph).to_f32() } else { 0.0 }
+    (u16_at(f.data, f.hmtx + i * 4).to_f32() + extra) / f.per_em
+}
+
+/// The subtables of each `kern` lookup, following extension lookups to what they wrap.
+priv fn kerning_tables(b: [u8], gpos: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    if gpos == 0 { return out }
+    let features = gpos + u16_at(b, gpos + 6).to_u64()
+    let lookups = gpos + u16_at(b, gpos + 8).to_u64()
+    let seen: Set<u32> = Set.new()
+    for i in 0..u16_at(b, features).to_u64() {
+        let record = features + 2 + i * 6
+        if u32_at(b, record) != 0x6b65726e { continue }
+        let feature = features + u16_at(b, record + 4).to_u64()
+        for k in 0..u16_at(b, feature + 2).to_u64() { let _ = seen.insert(u16_at(b, feature + 4 + k * 2)) }
+    }
+    for i in 0..u16_at(b, lookups).to_u64() {
+        if !seen.contains(i.to_u32()) { continue }
+        let lookup = lookups + u16_at(b, lookups + 2 + i * 2).to_u64()
+        let kind = u16_at(b, lookup)
+        let subs: Vec<u64> = []
+        for k in 0..u16_at(b, lookup + 4).to_u64() {
+            let sub = lookup + u16_at(b, lookup + 6 + k * 2).to_u64()
+            if kind == 9 && u16_at(b, sub + 2) == 2 { subs.push(sub + u32_at(b, sub + 4).to_u64()) }
+            if kind == 2 { subs.push(sub) }
+        }
+        if subs.len() > 0 { out.push(move subs) }
+    }
+    out
+}
+
+/// A glyph's place in a coverage table.
+priv fn covered(b: [u8], at: u64, glyph: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = u16_at(b, at + 2).to_u64()
+    let ranges = u16_at(b, at) == 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if !ranges {
+            let g = u16_at(b, at + 4 + mid * 2)
+            if g == glyph { return .Some(mid) }
+            if g < glyph { lo = mid + 1 } else { hi = mid }
+            continue
+        }
+        let r = at + 4 + mid * 6
+        if glyph > u16_at(b, r + 2) { lo = mid + 1 } else if glyph < u16_at(b, r) { hi = mid } else {
+            return .Some((u16_at(b, r + 4) + glyph - u16_at(b, r)).to_u64())
+        }
+    }
+    .None
+}
+
+priv fn class_of(b: [u8], at: u64, glyph: u32) -> u64 {
+    if u16_at(b, at) == 1 {
+        let first = u16_at(b, at + 2)
+        if glyph < first || glyph - first >= u16_at(b, at + 4) { return 0 }
+        return u16_at(b, at + 6 + (glyph - first).to_u64() * 2).to_u64()
+    }
+    let lo: u64 = 0
+    let hi = u16_at(b, at + 2).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = at + 4 + mid * 6
+        if glyph > u16_at(b, r + 2) { lo = mid + 1 } else if glyph < u16_at(b, r) { hi = mid } else { return u16_at(b, r + 4).to_u64() }
+    }
+    0
+}
+
+/// The change in advance from one positioning record, whose offsets count from `parent`.
+priv fn Font.spacing(f: Font, parent: u64, record: u64, format: u32) -> f32 {
+    let b: [u8] = f.data
+    let v = i16_at(b, record + 2 * (format & 3).popcount().to_u64()).to_f64()
+    if f.variation is .Some(change) && f.nudges != 0 && format & 64 != 0 {
+        let device = u16_at(b, record + 2 * (format & 63).popcount().to_u64()).to_u64()
+        if device != 0 && u16_at(b, parent + device + 4) == 0x8000 {
+            v += change.shift(b, f.nudges, u16_at(b, parent + device).to_u64(), u16_at(b, parent + device + 2).to_u64())
+        }
+    }
+    v.to_f32() / f.per_em
+}
+
+/// How much closer `right` sits after `left`, in ems. Each lookup adds its
+/// part; within one, the first subtable that knows the pair wins.
+pub fn Font.kern(f: Font, left: u32, right: u32) -> f32 {
+    let sum: f32 = 0.0
+    for lookup in f.pairs { sum += f.pair(lookup, left, right) }
+    sum
+}
+
+priv fn Font.pair(f: Font, lookup: [u64], left: u32, right: u32) -> f32 {
+    let b: [u8] = f.data
+    for sub in lookup {
+        let place = covered(b, sub + u16_at(b, sub + 2).to_u64(), left) ?? continue
+        let first = u16_at(b, sub + 4)
+        let second = u16_at(b, sub + 6)
+        let size = 2 * (first.popcount() + second.popcount()).to_u64()
+        // Values hold x and y placement before the advance; each is there only if its bit is set.
+        if first & 4 == 0 { continue }
+        if u16_at(b, sub) == 2 {
+            let row = class_of(b, sub + u16_at(b, sub + 8).to_u64(), left)
+            let column = class_of(b, sub + u16_at(b, sub + 10).to_u64(), right)
+            let columns = u16_at(b, sub + 14).to_u64()
+            return f.spacing(sub, sub + 16 + (row * columns + column) * size, first)
+        }
+        let set = sub + u16_at(b, sub + 10 + place * 2).to_u64()
+        for i in 0..u16_at(b, set).to_u64() {
+            let pair = set + 2 + i * (2 + size)
+            if u16_at(b, pair) == right { return f.spacing(set, pair + 2, first) }
+        }
+    }
+    0.0
+}
+
+/// The glyph's outline in ems, with y running down from the baseline.
+pub fn Font.outline(f: Font, glyph: u32) -> svg.PathBuf {
+    let out = svg.path_buf_new(32)
+    f.trace(glyph, svg.tf_scale(1.0 / f.per_em.to_f64(), -1.0 / f.per_em.to_f64()), 0, mut out)
+    out
+}
+
+priv fn Font.trace(f: Font, glyph: u32, place: svg.Transform, depth: u32, mut out: svg.PathBuf) {
+    if glyph >= f.glyphs || depth > 6 { return }
+    let b: [u8] = f.data
+    let i = glyph.to_u64()
+    let (from, to) = if f.long_loca { (u32_at(b, f.loca + i * 4).to_u64(), u32_at(b, f.loca + i * 4 + 4).to_u64()) } else {
+        (u16_at(b, f.loca + i * 2).to_u64() * 2, u16_at(b, f.loca + i * 2 + 2).to_u64() * 2)
+    }
+    if to <= from { return }
+    let at = f.glyf + from
+    let contours = i16_at(b, at)
+    if contours < 0 {
+        f.trace_parts(glyph, at + 10, place, depth, mut out)
+        return
+    }
+    let count = contours.to_u64()
+    if count == 0 { return }
+    let points = u16_at(b, at + 10 + (count - 1) * 2).to_u64() + 1
+    let p = at + 10 + count * 2
+    p += 2 + u16_at(b, p).to_u64()
+    let flags: Vec<u8> = Vec.with_capacity(points)
+    while flags.len() < points {
+        if p >= b.len() { return }
+        let flag = b[p]
+        p += 1
+        flags.push(flag)
+        if flag & 8 != 0 {
+            for _ in 0..u8_at(b, p) { if flags.len() < points { flags.push(flag) } }
+            p += 1
+        }
+    }
+    let xs: Vec<f64> = Vec.with_capacity(points)
+    let ys: Vec<f64> = Vec.with_capacity(points)
+    for axis in 0..2u64 {
+        let short: u8 = if axis == 0 { 2 } else { 4 }
+        let same: u8 = if axis == 0 { 16 } else { 32 }
+        let v: i32 = 0
+        for flag in flags {
+            if flag & short != 0 {
+                let d = u8_at(b, p).to_i32()
+                v += if flag & same != 0 { d } else { 0 - d }
+                p += 1
+            } else if flag & same == 0 {
+                v += i16_at(b, p)
+                p += 2
+            }
+            if axis == 0 { xs.push(v.to_f64()) } else { ys.push(v.to_f64()) }
+        }
+    }
+    if f.variation is .Some(v) {
+        let ends: Vec<u64> = [u16_at(b, at + 10 + c * 2).to_u64() for c in 0..count]
+        v.bend(b, glyph, ends, mut xs, mut ys)
+    }
+    let first: u64 = 0
+    for c in 0..count {
+        let last = u16_at(b, at + 10 + c * 2).to_u64()
+        if last >= points || last < first { return }
+        let n = last - first + 1
+        // Off-curve points in a row have an implied on-curve point halfway between them.
+        let start = place.apply(xs[first], ys[first])
+        if flags[first] & 1 == 0 {
+            let end = place.apply(xs[last], ys[last])
+            start = if flags[last] & 1 != 0 { end } else { svg.Pt { x: (start.x + end.x) / 2.0, y: (start.y + end.y) / 2.0 } }
+        }
+        out.move_to(start.x, start.y)
+        let bend: Option<svg.Pt> = .None
+        for k in 0..n {
+            let j = first + k
+            let q = place.apply(xs[j], ys[j])
+            let on = flags[j] & 1 != 0
+            if k == 0 && on { continue }
+            if bend is .Some(c1) {
+                let to = if on { q } else { svg.Pt { x: (c1.x + q.x) / 2.0, y: (c1.y + q.y) / 2.0 } }
+                out.quad_to(c1.x, c1.y, to.x, to.y)
+            } else if on { out.line_to(q.x, q.y) }
+            bend = if on { .None } else { .Some(q) }
+        }
+        if bend is .Some(c1) { out.quad_to(c1.x, c1.y, start.x, start.y) }
+        out.close()
+        first = last + 1
+    }
+}
+
+/// A glyph made of other glyphs, such as an accented letter.
+priv fn Font.trace_parts(f: Font, glyph: u32, start: u64, place: svg.Transform, depth: u32, mut out: svg.PathBuf) {
+    let b: [u8] = f.data
+    let p = start
+    let parts: Vec<(u32, svg.Transform)> = []
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for _ in 0..32u32 {
+        let flags = u16_at(b, p)
+        let part = u16_at(b, p + 2)
+        p += 4
+        let wide = flags & 1 != 0
+        let one: (i32, i32) = if wide { (i16_at(b, p), i16_at(b, p + 2)) } else { (signed_byte(u8_at(b, p)), signed_byte(u8_at(b, p + 1))) }
+        p += if wide { 4 } else { 2 }
+        let m = svg.tf_identity()
+        xs.push(if flags & 2 != 0 { one.0.to_f64() } else { 0.0 })
+        ys.push(if flags & 2 != 0 { one.1.to_f64() } else { 0.0 })
+        if flags & 8 != 0 {
+            m.a = fraction_at(b, p)
+            m.d = m.a
+            p += 2
+        } else if flags & 64 != 0 {
+            m.a = fraction_at(b, p)
+            m.d = fraction_at(b, p + 2)
+            p += 4
+        } else if flags & 128 != 0 {
+            m.a = fraction_at(b, p)
+            m.b = fraction_at(b, p + 2)
+            m.c = fraction_at(b, p + 4)
+            m.d = fraction_at(b, p + 6)
+            p += 8
+        }
+        parts.push((part, m))
+        if flags & 32 == 0 { break }
+    }
+    if f.variation is .Some(v) { v.bend(b, glyph, [], mut xs, mut ys) }
+    for i in 0..parts.len() {
+        let (part, m) = parts[i]
+        m.e = xs[i]
+        m.f = ys[i]
+        f.trace(part, svg.tf_mul(place, m), depth + 1, mut out)
+    }
+}

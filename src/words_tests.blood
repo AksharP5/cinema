@@ -1,0 +1,15 @@
+namespace cinema
+
+test "a line keeps quoted text whole and drops comments" {
+    let lines = read_lines("# intro\n\nclick issue # opens it\ntype \"Offline \\\"sync\\\"\" over 700\ntheme --accent #5b8cff\n")?
+    assert lines.len() == 3
+    assert lines[0].number == 3 && lines[0].words.len() == 2
+    assert lines[1].words[1] == "Offline \"sync\""
+    assert lines[1].option("over", "milliseconds")? is .Some(ms) && ms == 700.0
+    assert lines[2].words[2] == "#5b8cff"
+}
+
+test "an unclosed quote names its line" {
+    let msg = try { let _ = read_lines("wait 10\ntype \"Off")?; "" } catch { Fault { msg } => msg }
+    assert msg == "line 2: a quote is never closed"
+}

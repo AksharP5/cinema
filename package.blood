@@ -1,0 +1,15 @@
+/// `cinema`: records a local web app as layers and films them.
+/// Capture, the scene model, painting and direction share one namespace; `main` only parses
+/// arguments and wires the host.
+Package {
+    name: "cinema"
+    version: "0.1.0"
+    src: "src"
+    entry: "cinema.main"
+    deps: [
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "brotli", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+    ]
+}

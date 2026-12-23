@@ -1,0 +1,134 @@
+/// Inline SVG, kept as shapes instead of pixels so that an icon stays sharp at any size and angle.
+namespace cinema
+
+pub struct Shape {
+    pub path: svg.PathBuf
+    /// `.None` paints with the color of the text around the icon.
+    pub color: Option<Color>
+    pub alpha: f32
+    pub even_odd: bool
+}
+
+pub struct Icon { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub shapes: Vec<Shape> }
+
+priv fn whole(text: str) -> svg.Span { svg.Span { start: 0, end: text.len() } }
+
+/// The value of `name="..."` inside one tag.
+priv fn value(tag: str, name: str) -> str {
+    let from = tag.find(" $name=\"") ?? return ""
+    let start = from + name.len() + 3
+    let end = tag.find_from("\"", start) ?? return ""
+    tag[start..end].clone()
+}
+
+priv fn number(tag: str, name: str) -> f64 { parse_number(value(tag, name)).to_f64() }
+
+/// Reads the markup `Reader.vector` writes: an `<svg>` holding shapes and `<g transform>` groups.
+pub fn read_icon(markup: str) -> Icon {
+    let icon = Icon { x: 0.0, y: 0.0, w: 24.0, h: 24.0, shapes: [] }
+    let places: Vec<svg.Transform> = [svg.tf_identity()]
+    for piece in markup.split("<") {
+        let tag = piece.clone()
+        let name = tag[..tag.find(" ") ?? tag.find(">") ?? tag.len()].clone()
+        let here = places[places.len() - 1]
+        if name == "svg" {
+            let box = [parse_number(v).to_f64() for v in value(tag, "viewBox").replace(",", " ").split(" ") if !v.is_empty()]
+            if box.len() == 4 {
+                icon.x = box[0]
+                icon.y = box[1]
+                icon.w = std.f64.max(box[2], 0.001)
+                icon.h = std.f64.max(box[3], 0.001)
+            }
+            continue
+        }
+        if name == "g" {
+            let turn = value(tag, "transform")
+            places.push(svg.tf_mul(here, svg.parse_transform(turn, whole(turn))))
+            continue
+        }
+        if name == "/g" {
+            if places.len() > 1 { let _ = try places.pop() }
+            continue
+        }
+        let path = svg.path_buf_new(16)
+        match name {
+            "path" => {
+                let d = value(tag, "d")
+                svg.parse_path_d(d, whole(d), mut path)
+            }
+            "circle" => svg.build_ellipse_path(mut path, number(tag, "cx"), number(tag, "cy"), number(tag, "r"), number(tag, "r"))
+            "ellipse" => svg.build_ellipse_path(mut path, number(tag, "cx"), number(tag, "cy"), number(tag, "rx"), number(tag, "ry"))
+            "rect" => {
+                let rx = if value(tag, "rx").is_empty() { number(tag, "ry") } else { number(tag, "rx") }
+                let ry = if value(tag, "ry").is_empty() { rx } else { number(tag, "ry") }
+                svg.build_rect_path(mut path, number(tag, "x"), number(tag, "y"), number(tag, "width"), number(tag, "height"), rx, ry)
+            }
+            "line" => {
+                path.move_to(number(tag, "x1"), number(tag, "y1"))
+                path.line_to(number(tag, "x2"), number(tag, "y2"))
+            }
+            "polyline" | "polygon" => {
+                let points = value(tag, "points")
+                svg.build_points_path(points, whole(points), name == "polygon", mut path)
+            }
+            _ => continue
+        }
+        let turn = value(tag, "transform")
+        let place = if turn.is_empty() { here } else { svg.tf_mul(here, svg.parse_transform(turn, whole(turn))) }
+        let fill = value(tag, "fill")
+        if fill != "none" && name != "line" {
+            icon.shapes.push(Shape {
+                path: placed(path, place), color: paint_of(fill)
+                alpha: opacity(value(tag, "fill-opacity")), even_odd: value(tag, "fill-rule") == "evenodd"
+            })
+        }
+        let stroke = value(tag, "stroke")
+        let width = value(tag, "stroke-width")
+        if !stroke.is_empty() && stroke != "none" && width != "0" {
+            let style = svg.StrokeStyle {
+                width: if width.is_empty() { 1.0 } else { parse_number(width).to_f64() }
+                cap: match value(tag, "stroke-linecap") { "round" => .Round, "square" => .Square, _ => .Butt }
+                join: match value(tag, "stroke-linejoin") { "round" => .Round, "bevel" => .Bevel, _ => .Miter }
+                miter_limit: 4.0
+            }
+            let outline = svg.path_buf_new(64)
+            let scratch = svg.stroke_scratch_new()
+            svg.expand_stroke(path, style, icon.w * 0.0005, mut scratch, mut outline)
+            icon.shapes.push(Shape { path: placed(outline, place), color: paint_of(stroke), alpha: opacity(value(tag, "stroke-opacity")), even_odd: false })
+        }
+    }
+    icon
+}
+
+priv fn paint_of(text: str) -> Option<Color> { if text == "currentColor" { .None } else { .Some(parse_color(text) ?? Color { r: 0, g: 0, b: 0, a: 255 }) } }
+
+priv fn opacity(text: str) -> f32 { if text.is_empty() { 1.0 } else { parse_number(text) } }
+
+priv fn placed(path: svg.PathBuf, by: svg.Transform) -> svg.PathBuf {
+    let out = svg.path_buf_new(path.cmds.len())
+    for cmd in path.cmds {
+        match cmd {
+            .Move { x, y } => {
+                let p = by.apply(x, y)
+                out.move_to(p.x, p.y)
+            }
+            .Line { x, y } => {
+                let p = by.apply(x, y)
+                out.line_to(p.x, p.y)
+            }
+            .Quad { cx, cy, x, y } => {
+                let c = by.apply(cx, cy)
+                let p = by.apply(x, y)
+                out.quad_to(c.x, c.y, p.x, p.y)
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                let c = by.apply(c1x, c1y)
+                let e = by.apply(c2x, c2y)
+                let p = by.apply(x, y)
+                out.cubic_to(c.x, c.y, e.x, e.y, p.x, p.y)
+            }
+            .Close => out.close()
+        }
+    }
+    out
+}

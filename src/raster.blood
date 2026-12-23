@@ -1,0 +1,439 @@
+/// Fills shapes with exact edge coverage. Every shape goes through a plane-to-screen projection,
+/// so a page seen flat and a page seen in 3D are drawn by the same code.
+namespace cinema
+
+/// Pixels as premultiplied `0xAABBGGRR`, which is R, G, B, A in memory.
+pub struct Canvas {
+    pub w: u64
+    pub h: u64
+    pub px: Vec<u32>
+}
+
+pub fn Canvas.new(w: u64, h: u64) -> Canvas { Canvas { w, h, px: Vec.filled(w * h, 0u32) } }
+
+/// Maps a flat plane onto the screen. For a plane seen straight on, `g` and `h` are zero.
+@derive(Copy, Eq, Show)
+pub struct Lens {
+    pub a: f64 = 1.0
+    pub b: f64 = 0.0
+    pub c: f64 = 0.0
+    pub d: f64 = 0.0
+    pub e: f64 = 1.0
+    pub f: f64 = 0.0
+    pub g: f64 = 0.0
+    pub h: f64 = 0.0
+    pub i: f64 = 1.0
+}
+
+/// Shapes this close to the eye are cut away rather than blown up without limit.
+priv const NEAR: f64 = 0.05
+
+@inline
+pub fn Lens.apply(m: Lens, x: f64, y: f64) -> (f64, f64) {
+    let w = m.g * x + m.h * y + m.i
+    let k = 1.0 / (if w < NEAR { NEAR } else { w })
+    ((m.a * x + m.b * y + m.c) * k, (m.d * x + m.e * y + m.f) * k)
+}
+
+pub fn Lens.is_flat(m: Lens) -> bool { m.g == 0.0 && m.h == 0.0 && m.b == 0.0 && m.d == 0.0 }
+
+/// `m` applied after `inner`.
+pub fn Lens.after(m: Lens, n: Lens) -> Lens {
+    Lens {
+        a: m.a * n.a + m.b * n.d + m.c * n.g, b: m.a * n.b + m.b * n.e + m.c * n.h, c: m.a * n.c + m.b * n.f + m.c * n.i
+        d: m.d * n.a + m.e * n.d + m.f * n.g, e: m.d * n.b + m.e * n.e + m.f * n.h, f: m.d * n.c + m.e * n.f + m.f * n.i
+        g: m.g * n.a + m.h * n.d + m.i * n.g, h: m.g * n.b + m.h * n.e + m.i * n.h, i: m.g * n.c + m.h * n.f + m.i * n.i
+    }
+}
+
+/// The lens that undoes `m`, up to a scale that projection divides out again.
+pub fn Lens.inverse(m: Lens) -> Lens {
+    let a = m.e * m.i - m.f * m.h
+    let d = m.f * m.g - m.d * m.i
+    let g = m.d * m.h - m.e * m.g
+    let det = m.a * a + m.b * d + m.c * g
+    let k = if det.abs() < 1e-12 { 0.0 } else { 1.0 / det }
+    Lens {
+        a: a * k, b: (m.c * m.h - m.b * m.i) * k, c: (m.b * m.f - m.c * m.e) * k
+        d: d * k, e: (m.a * m.i - m.c * m.g) * k, f: (m.c * m.d - m.a * m.f) * k
+        g: g * k, h: (m.b * m.g - m.a * m.h) * k, i: (m.a * m.e - m.b * m.d) * k
+    }
+}
+
+pub fn Lens.scale(sx: f64, sy: f64) -> Lens { Lens { a: sx, e: sy } }
+pub fn Lens.move_by(x: f64, y: f64) -> Lens { Lens { c: x, f: y } }
+
+/// Coverage being gathered for one shape. `cells` holds how much each pixel's coverage differs
+/// from the pixel to its left, so a row's running sum is its coverage. Only the blocks an edge
+/// touched are ever read or cleared; between them coverage is constant.
+pub struct Mask {
+    w: u64
+    h: u64
+    cells: Vec<f32>
+    touched: Vec<u64>
+    /// Pixels per bit of `touched`.
+    block: u64
+    top: u64
+    bottom: u64
+    /// Whether overlapping contours cancel out instead of adding up.
+    pub even_odd: bool = false
+}
+
+pub fn Mask.new(w: u64, h: u64) -> Mask {
+    let block = (w + 2 + 63) / 64
+    Mask { w, h, cells: Vec.filled((block * 64) * h, 0.0f32), touched: Vec.filled(h, 0u64), block, top: h, bottom: 0 }
+}
+
+pub fn Mask.is_empty(m: Mask) -> bool { m.top >= m.bottom }
+
+@inline
+priv fn Mask.add(mut m: Mask, row: u64, x: u64, v: f32) {
+    let i = row * m.block * 64 + x
+    m.cells[i] = m.cells[i] + v
+}
+
+/// One straight edge. Which way it runs decides whether it adds or removes coverage.
+pub fn Mask.line(mut m: Mask, ax: f64, ay: f64, bx: f64, by: f64) {
+    if ay == by { return }
+    let down = ay < by
+    let (x0, y0, x1, y1) = if down { (ax, ay, bx, by) } else { (bx, by, ax, ay) }
+    let height = m.h.to_f64()
+    if y1 <= 0.0 || y0 >= height || !(x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()) { return }
+    let slope = (x1 - x0) / (y1 - y0)
+    let x = x0
+    let y = y0
+    if y < 0.0 {
+        x -= y * slope
+        y = 0.0
+    }
+    let end = if y1 > height { height } else { y1 }
+    let row = y.to_u64()
+    if row < m.top { m.top = row }
+    let limit = m.w.to_f64()
+    let sign: f64 = if down { 1.0 } else { -1.0 }
+    while y < end && row < m.h {
+        let floor = (row + 1).to_f64()
+        let next = if floor < end { floor } else { end }
+        let dy = next - y
+        let nx = x + slope * dy
+        let d = dy * sign
+        // Outside the window an edge still counts, at the nearest side.
+        let p = std.f64.clamp(x, 0.0, limit)
+        let q = std.f64.clamp(nx, 0.0, limit)
+        let (l, r) = if p < q { (p, q) } else { (q, p) }
+        let first = l.to_u64()
+        let last = r.to_u64()
+        for b in first / m.block..(last + 1) / m.block + 1 { m.touched[row] = m.touched[row] | (1u64 << b) }
+        if first == last {
+            let part = d * (1.0 - ((l + r) / 2.0 - first.to_f64()))
+            m.add(row, first, part.to_f32())
+            m.add(row, first + 1, (d - part).to_f32())
+        } else {
+            // The edge crosses several pixels: each takes the area to the right of the edge in it.
+            let per = d / (r - l)
+            let before: f64 = 0.0
+            let from = l
+            for c in first..last + 1 {
+                let stop = if c == last { r } else { (c + 1).to_f64() }
+                let run = (stop - from) * per
+                let area = run * (1.0 - ((from + stop) / 2.0 - c.to_f64()))
+                m.add(row, c, (area + before).to_f32())
+                before = run - area
+                from = stop
+            }
+            m.add(row, last + 1, before.to_f32())
+        }
+        x = nx
+        y = next
+        row += 1
+    }
+    if row > m.bottom { m.bottom = row }
+}
+
+/// Adds a filled path seen through `lens`.
+pub fn Mask.path(mut m: Mask, path: svg.PathBuf, lens: Lens) {
+    let start: (f64, f64) = (0.0, 0.0)
+    let at: (f64, f64) = (0.0, 0.0)
+    for cmd in path.cmds {
+        match cmd {
+            .Move { x, y } => {
+                m.line(at.0, at.1, start.0, start.1)
+                start = lens.apply(x, y)
+                at = start
+            }
+            .Line { x, y } => {
+                let to = lens.apply(x, y)
+                m.line(at.0, at.1, to.0, to.1)
+                at = to
+            }
+            .Quad { cx, cy, x, y } => {
+                let c = lens.apply(cx, cy)
+                let to = lens.apply(x, y)
+                // Straight pieces no more than a tenth of a pixel off the curve.
+                let off = (at.0 - 2.0 * c.0 + to.0).abs() + (at.1 - 2.0 * c.1 + to.1).abs()
+                let n = pieces(off * 2.5)
+                let last = at
+                for i in 1..n + 1 {
+                    let t = i.to_f64() / n.to_f64()
+                    let u = 1.0 - t
+                    let p = (u * u * at.0 + 2.0 * u * t * c.0 + t * t * to.0, u * u * at.1 + 2.0 * u * t * c.1 + t * t * to.1)
+                    m.line(last.0, last.1, p.0, p.1)
+                    last = p
+                }
+                at = to
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                let c = lens.apply(c1x, c1y)
+                let e = lens.apply(c2x, c2y)
+                let to = lens.apply(x, y)
+                let off = std.f64.max((at.0 - 2.0 * c.0 + e.0).abs() + (at.1 - 2.0 * c.1 + e.1).abs(), (c.0 - 2.0 * e.0 + to.0).abs() + (c.1 - 2.0 * e.1 + to.1).abs())
+                let n = pieces(off * 7.5)
+                let last = at
+                for i in 1..n + 1 {
+                    let t = i.to_f64() / n.to_f64()
+                    let u = 1.0 - t
+                    let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                    let p = (k0 * at.0 + k1 * c.0 + k2 * e.0 + k3 * to.0, k0 * at.1 + k1 * c.1 + k2 * e.1 + k3 * to.1)
+                    m.line(last.0, last.1, p.0, p.1)
+                    last = p
+                }
+                at = to
+            }
+            .Close => {
+                m.line(at.0, at.1, start.0, start.1)
+                at = start
+            }
+        }
+    }
+    m.line(at.0, at.1, start.0, start.1)
+}
+
+@inline
+priv fn pieces(error: f64) -> u64 { std.num.clamp(error.sqrt().ceil().to_u64(), 1, 48) }
+
+/// Adds a rectangle with its corners rounded by `radius` (top left, then clockwise). `hole` winds
+/// it the other way, which cuts it out of what is already there.
+pub fn round_rect(mut out: svg.PathBuf, x0: f64, y0: f64, x1: f64, y1: f64, radius: [f64; 4], hole: bool) {
+    // How far a curve's handles sit from the corner to draw a quarter circle.
+    let k = 0.44771525
+    let r = radius
+    if hole {
+        out.move_to(x0 + r[0], y0)
+        if r[0] > 0.0 { out.cubic_to(x0 + r[0] * k, y0, x0, y0 + r[0] * k, x0, y0 + r[0]) }
+        out.line_to(x0, y1 - r[3])
+        if r[3] > 0.0 { out.cubic_to(x0, y1 - r[3] * k, x0 + r[3] * k, y1, x0 + r[3], y1) }
+        out.line_to(x1 - r[2], y1)
+        if r[2] > 0.0 { out.cubic_to(x1 - r[2] * k, y1, x1, y1 - r[2] * k, x1, y1 - r[2]) }
+        out.line_to(x1, y0 + r[1])
+        if r[1] > 0.0 { out.cubic_to(x1, y0 + r[1] * k, x1 - r[1] * k, y0, x1 - r[1], y0) }
+        out.close()
+        return
+    }
+    out.move_to(x0 + r[0], y0)
+    out.line_to(x1 - r[1], y0)
+    if r[1] > 0.0 { out.cubic_to(x1 - r[1] * k, y0, x1, y0 + r[1] * k, x1, y0 + r[1]) }
+    out.line_to(x1, y1 - r[2])
+    if r[2] > 0.0 { out.cubic_to(x1, y1 - r[2] * k, x1 - r[2] * k, y1, x1 - r[2], y1) }
+    out.line_to(x0 + r[3], y1)
+    if r[3] > 0.0 { out.cubic_to(x0 + r[3] * k, y1, x0, y1 - r[3] * k, x0, y1 - r[3]) }
+    out.line_to(x0, y0 + r[0])
+    if r[0] > 0.0 { out.cubic_to(x0, y0 + r[0] * k, x0 + r[0] * k, y0, x0 + r[0], y0) }
+    out.close()
+}
+
+/// What fills a shape.
+pub enum Paint {
+    Solid { color: u32 }
+    /// `ramp` runs along the plane's direction (`x`, `y`), starting at `from`.
+    Ramp { ramp: Vec<u32>, x: f64, y: f64, from: f64, back: Lens }
+}
+
+@inline
+pub fn premultiply(c: Color, fade: f32) -> u32 {
+    let a = (c.a.to_f32() * fade + 0.5).to_u32()
+    a << 24 | ((c.b.to_u32() * a + 127) / 255) << 16 | ((c.g.to_u32() * a + 127) / 255) << 8 | ((c.r.to_u32() * a + 127) / 255)
+}
+
+/// Every channel of `px` times `a` / 255, rounded.
+@inline(always)
+@overflow(wrap)
+pub fn fade(px: u32, a: u32) -> u32 {
+    let lo = (px & 0xff00ff) * a + 0x800080
+    let hi = ((px >> 8) & 0xff00ff) * a + 0x800080
+    ((lo + ((lo >> 8) & 0xff00ff)) >> 8) & 0xff00ff | ((hi + ((hi >> 8) & 0xff00ff)) & 0xff00ff00)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn over(under: u32, top: u32) -> u32 { top + fade(under, 255 - (top >> 24)) }
+
+/// `fade` on eight pixels.
+@inline(always)
+@overflow(wrap)
+pub fn fade8(px: simd<u32, 8>, a: simd<u32, 8>) -> simd<u32, 8> {
+    let pair = std.simd.u32x8.splat(0xff00ff)
+    let half = std.simd.u32x8.splat(0x800080)
+    let by = std.simd.u32x8.splat(8)
+    let lo = (px & pair) * a + half
+    let hi = ((px >> by) & pair) * a + half
+    ((lo + ((lo >> by) & pair)) >> by) & pair | (((hi + ((hi >> by) & pair)) >> by) & pair) << by
+}
+
+/// Lays one color over a stretch of pixels.
+@overflow(wrap)
+priv fn span(mut px: [u32], color: u32) {
+    if color == 0 { return }
+    let i: u64 = 0
+    let end = px.len()
+    let top = std.simd.u32x8.splat(color)
+    if color >> 24 == 255 {
+        while i + 8 <= end {
+            std.simd.u32x8.store_slice(top, mut px, i)
+            i += 8
+        }
+        while i < end {
+            px[i] = color
+            i += 1
+        }
+        return
+    }
+    let keep = std.simd.u32x8.splat(255 - (color >> 24))
+    while i + 8 <= end {
+        std.simd.u32x8.store_slice(top + fade8(std.simd.u32x8.load_slice(px, i), keep), mut px, i)
+        i += 8
+    }
+    while i < end {
+        px[i] = over(px[i], color)
+        i += 1
+    }
+}
+
+priv fn Paint.at(p: Paint, x: u64, y: u64) -> u32 {
+    match p {
+        .Solid(color) => color
+        .Ramp { ramp, x: dx, y: dy, from, back } => {
+            let (u, v) = back.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let t = std.f64.clamp(u * dx + v * dy - from, 0.0, 1.0)
+            ramp[(t * (ramp.len() - 1).to_f64() + 0.5).to_u64()]
+        }
+    }
+}
+
+/// The part of the canvas a shape may touch.
+pub struct Clip {
+    pub x0: u64
+    pub y0: u64
+    pub x1: u64
+    pub y1: u64
+    /// Coverage for the whole canvas, when the edge is not a plain upright rectangle.
+    pub soft: Vec<u8> = []
+}
+
+pub fn Clip.all(c: Canvas) -> Clip { Clip { x0: 0, y0: 0, x1: c.w, y1: c.h } }
+
+/// Replaces every pixel. `span` alone would lay a see-through color over what is there.
+pub fn Canvas.clear(mut c: Canvas, color: u32) {
+    if color >> 24 == 255 {
+        span(mut c.px[0..c.px.len()], color)
+        return
+    }
+    for i in 0..c.px.len() { c.px[i] = color }
+}
+
+/// Paints the gathered shape and empties the mask. `curve` adjusts coverage, for text.
+pub fn Canvas.fill(mut c: Canvas, mut m: Mask, paint: Paint, curve: [u8], clip: Clip) {
+    let solid: Option<u32> = if paint is .Solid(color) { .Some(color) } else { .None }
+    let stride = m.block * 64
+    for row in m.top..std.num.min(m.bottom, c.h) {
+        let bits = m.touched[row]
+        m.touched[row] = 0
+        let outside = row < clip.y0 || row >= clip.y1
+        let at = row * c.w
+        let cells = row * stride
+        let sum: f32 = 0.0
+        let x: u64 = 0
+        while bits != 0 {
+            let b = bits.trailing_zeros()
+            bits = bits & (bits - 1)
+            // Between touched blocks coverage does not change.
+            let from = b * m.block
+            if from > x && !outside { c.run(at, x, from, row, level(sum, m.even_odd, curve), paint, solid, clip) }
+            for i in from..from + m.block {
+                let v = m.cells[cells + i]
+                if v != 0.0 {
+                    m.cells[cells + i] = 0.0
+                    sum += v
+                }
+                if i < clip.x0 || i >= clip.x1 || outside { continue }
+                let cover = level(sum, m.even_odd, curve)
+                if cover == 0 { continue }
+                if clip.soft.len() > 0 { cover = (cover * clip.soft[at + i].to_u32() + 127) / 255 }
+                let color = solid ?? paint.at(i, row)
+                c.px[at + i] = over(c.px[at + i], if cover == 255 { color } else { fade(color, cover) })
+            }
+            x = from + m.block
+        }
+        if x < c.w && !outside { c.run(at, x, c.w, row, level(sum, m.even_odd, curve), paint, solid, clip) }
+    }
+    m.top = m.h
+    m.bottom = 0
+}
+
+@inline(always)
+priv fn level(sum: f32, even_odd: bool, curve: [u8]) -> u32 {
+    let area = sum.abs()
+    if even_odd {
+        area = area - (area / 2.0).floor() * 2.0
+        if area > 1.0 { area = 2.0 - area }
+    }
+    let v = area * 255.0 + 0.5
+    let cover = if v >= 255.0 { 255 } else { v.to_u32() }
+    if curve.len() == 256 { curve[cover.to_u64()].to_u32() } else { cover }
+}
+
+/// A stretch of one row with the same coverage throughout.
+priv fn Canvas.run(mut c: Canvas, at: u64, start: u64, stop: u64, row: u64, cover: u32, paint: Paint, solid: Option<u32>, clip: Clip) {
+    let from = std.num.max(start, clip.x0)
+    let to = std.num.min(stop, clip.x1)
+    if cover == 0 || from >= to { return }
+    if solid is .Some(color) && clip.soft.len() == 0 {
+        span(mut c.px[at + from..at + to], if cover == 255 { color } else { fade(color, cover) })
+        return
+    }
+    for i in from..to {
+        let k = if clip.soft.len() > 0 { (cover * clip.soft[at + i].to_u32() + 127) / 255 } else { cover }
+        if k == 0 { continue }
+        c.px[at + i] = over(c.px[at + i], fade(paint.at(i, row), k))
+    }
+}
+
+/// Empties the mask into plain coverage, for clips and cached glyphs.
+pub fn Mask.take_coverage(mut m: Mask) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(m.w * m.h, 0u8)
+    let stride = m.block * 64
+    for row in m.top..std.num.min(m.bottom, m.h) {
+        let bits = m.touched[row]
+        m.touched[row] = 0
+        let sum: f32 = 0.0
+        let x: u64 = 0
+        while x < m.w || bits != 0 {
+            let from = if bits == 0 { m.w } else { bits.trailing_zeros() * m.block }
+            let flat = level(sum, m.even_odd, []).to_u8()
+            if flat != 0 { for i in x..std.num.min(from, m.w) { out[row * m.w + i] = flat } }
+            if bits == 0 { break }
+            bits = bits & (bits - 1)
+            for i in from..from + m.block {
+                let v = m.cells[row * stride + i]
+                if v != 0.0 {
+                    m.cells[row * stride + i] = 0.0
+                    sum += v
+                }
+                if i < m.w { out[row * m.w + i] = level(sum, m.even_odd, []).to_u8() }
+            }
+            x = from + m.block
+        }
+    }
+    m.top = m.h
+    m.bottom = 0
+    out
+}

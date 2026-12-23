@@ -1,0 +1,83 @@
+/// The line format shared by `.steps` and `.film` files: one instruction per line, words split by
+/// spaces, `"quotes"` for text with spaces, and `#` followed by a space for a comment.
+namespace cinema
+
+/// A failure worth showing to a person, already worded for them.
+@derive(Show)
+pub struct Fault {
+    pub msg: str
+}
+
+pub struct Line {
+    pub number: u64
+    pub words: Vec<str>
+}
+
+pub fn read_lines(text: str) -> Vec<Line> fails { Fault } {
+    let out: Vec<Line> = []
+    let number: u64 = 0
+    for raw in text.lines() {
+        number += 1
+        let words = split_words(raw, number)?
+        if words.len() > 0 { out.push(Line { number, words: move words }) }
+    }
+    out
+}
+
+priv fn split_words(raw: str, number: u64) -> Vec<str> fails { Fault } {
+    let words: Vec<str> = []
+    let b: [u8] = raw
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] == ' ' || b[at] == '\t' || b[at] == '\r' {
+            at += 1
+            continue
+        }
+        if b[at] == '#' && (at + 1 == b.len() || b[at + 1] == ' ') { break }
+        let word = std.bytes.Bytes.new()
+        if b[at] != '"' {
+            while at < b.len() && b[at] != ' ' && b[at] != '\t' && b[at] != '\r' {
+                word.push_byte(b[at])
+                at += 1
+            }
+            words.push(std.text.from_utf8_lossy(word))
+            continue
+        }
+        at += 1
+        loop {
+            if at >= b.len() { fail Fault { msg: "line $number: a quote is never closed" } }
+            let c = b[at]
+            at += 1
+            if c == '"' { break }
+            if c == '\\' && at < b.len() {
+                c = if b[at] == 'n' { '\n' } else { b[at] }
+                at += 1
+            }
+            word.push_byte(c)
+        }
+        words.push(std.text.from_utf8_lossy(word))
+    }
+    words
+}
+
+pub fn Line.error(l: Line, why: str) -> Fault { Fault { msg: "line ${l.number}: $why" } }
+
+/// The word at `i`, or a failure naming what was expected there.
+pub fn Line.word(l: Line, i: u64, what: str) -> str fails { Fault } {
+    if l.words.get_view(i) is .Some(w) { return w.to_owned() }
+    fail l.error("`${l.words[0]}` needs $what")
+}
+
+pub fn Line.number(l: Line, i: u64, what: str) -> f32 fails { Fault } {
+    let word = l.word(i, what)?
+    let n = std.num.parse_f64(word) catch { _ => fail l.error("`$word` should be $what") }
+    n.to_f32()
+}
+
+/// The value after the option word `name`, as in `over 400`.
+pub fn Line.option(l: Line, name: str, what: str) -> Option<f32> fails { Fault } {
+    for i in 1..l.words.len() {
+        if l.words[i] == name { return .Some(l.number(i + 1, what)?) }
+    }
+    .None
+}

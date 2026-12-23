@@ -1,0 +1,252 @@
+/// A take: what the page looked like at every frame, as named layers instead of pixels.
+/// On disk it is a folder holding `take.json`, the fonts and images the page painted, and
+/// optionally `reference/`, the browser's own pixels for checking a replay against.
+namespace cinema
+
+/// One line of laid-out text. `y` and `h` cover the font's ascent and descent, not the line height.
+@derive(Eq, std.Json)
+pub struct TextLine {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub text: str
+}
+
+/// One painted thing. A layer's `id` stays the same for as long as the page keeps it, across
+/// moves, restyles and rerenders. Coordinates are CSS pixels from the top left of the page.
+@derive(Eq, std.Json)
+pub struct Layer {
+    pub id: str
+    /// The layer it sits inside in the document, and the one whose edges cut it off.
+    @std.Json(rename: "in", omit_empty: true) pub parent: str = ""
+    @std.Json(omit_empty: true) pub clip: str = ""
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    /// How much CSS transforms enlarge it. Its position and size already include this.
+    pub scale: f32 = 1.0
+    pub style: u32
+    @std.Json(omit_empty: true) pub lines: Vec<TextLine> = []
+    /// Inline SVG markup, in its own coordinates.
+    @std.Json(omit_empty: true) pub svg: str = ""
+    /// An image file inside the take.
+    @std.Json(omit_empty: true) pub image: str = ""
+}
+
+/// Everything on the page at one moment, back to front.
+pub struct Scene { pub layers: Vec<Layer> }
+
+@derive(std.Json)
+pub struct Frame {
+    pub t: u64
+    pub scene: u32
+    @std.Json(omit_empty: true) pub focus: str = ""
+    /// The number of its picture in `reference/`.
+    @std.Json(omit_empty: true) pub shot: Option<u32> = .None
+}
+
+/// Something the driver did: `move`, `down`, `up`, `key`, `scroll`, or a `mark` for the director.
+/// A `key` never says which key, so typed text only appears in a take if the page showed it.
+@derive(std.Json)
+pub struct Event {
+    pub t: u64
+    pub kind: str
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    @std.Json(omit_empty: true) pub target: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Face {
+    pub family: str
+    pub weight: u32 = 400
+    pub italic: bool = false
+    /// The letter size this is for, when the font has a different cut for each. 0 means any.
+    pub size: f32 = 0.0
+    pub file: str
+}
+
+@derive(std.Json)
+pub struct Token { pub name: str, pub value: str }
+
+@derive(std.Json)
+pub struct Rule { pub p: str, pub v: str }
+
+pub struct Take {
+    pub dir: str = ""
+    pub title: str = ""
+    pub width: u32
+    pub height: u32
+    pub duration: u64 = 0
+    /// CSS custom properties of the page's root, so a theme can be changed by name.
+    pub tokens: Vec<Token> = []
+    pub faces: Vec<Face> = []
+    pub sheets: Vec<Vec<Rule>> = []
+    pub scenes: Vec<Scene> = []
+    pub frames: Vec<Frame> = []
+    pub events: Vec<Event> = []
+    /// What the capture met and could not record faithfully.
+    pub gaps: Vec<str> = []
+}
+
+/// How a scene is stored: what changed since the one before it.
+@derive(std.Json)
+priv struct Change {
+    @std.Json(omit_empty: true) order: Vec<str> = []
+    @std.Json(omit_empty: true) set: Vec<Layer> = []
+}
+
+@derive(std.Json)
+priv struct File {
+    cinema: u32
+    title: str = ""
+    width: u32
+    height: u32
+    duration: u64
+    tokens: Vec<Token> = []
+    fonts: Vec<Face> = []
+    gaps: Vec<str> = []
+    styles: Vec<Vec<Rule>> = []
+    events: Vec<Event> = []
+    frames: Vec<Frame>
+    scenes: Vec<Change>
+}
+
+pub const FORMAT: u32 = 1
+
+/// The frame on screen at `t`.
+pub fn Take.at(take: Take, t: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = take.frames.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if take.frames[mid].t <= t { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Take.mark(take: Take, name: str) -> Option<u64> {
+    for e in take.events {
+        if e.kind == "mark" && e.target == name { return .Some(e.t) }
+    }
+    .None
+}
+
+pub fn Take.styles(take: Take) -> Vec<Style> {
+    let out: Vec<Style> = []
+    for sheet in take.sheets {
+        let s = Style {}
+        for r in sheet { s.set(r.p, r.v) }
+        out.push(move s)
+    }
+    out
+}
+
+pub fn Scene.find(scene: Scene, id: str) -> Option<u64> {
+    for i in 0..scene.layers.len() {
+        if scene.layers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn change(before: [Layer], now: [Layer]) -> Change {
+    let out = Change {}
+    let was: Map<str, u64> = Map.new()
+    let same = before.len() == now.len()
+    for i in 0..before.len() {
+        was.insert(before[i].id.clone(), i)
+        same = same && before[i].id == now[i].id
+    }
+    for layer in now {
+        let known = if was.lookup(layer.id) is .Some(i) { before[i] == layer } else { false }
+        if !known { out.set.push(layer.clone()) }
+        if !same { out.order.push(layer.id.clone()) }
+    }
+    out
+}
+
+priv fn push_rows<T: std.Json>(mut out: std.bytes.Bytes, name: str, rows: [T]) {
+    out.push_str(",\n\"$name\":[")
+    for i in 0..rows.len() {
+        out.push_str(if i == 0 { "\n" } else { ",\n" })
+        out.push_str(std.json.encode(rows[i]))
+    }
+    out.push_str("]")
+}
+
+/// `take.json`, one record per line so that version control shows what changed.
+pub fn Take.encode(take: Take) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"cinema\":$FORMAT,\"title\":${std.json.encode(take.title)},\"width\":${take.width},\"height\":${take.height},\"duration\":${take.duration}")
+    push_rows(mut out, "tokens", take.tokens)
+    push_rows(mut out, "fonts", take.faces)
+    push_rows(mut out, "gaps", take.gaps)
+    push_rows(mut out, "styles", take.sheets)
+    push_rows(mut out, "events", take.events)
+    push_rows(mut out, "frames", take.frames)
+    let changes: Vec<Change> = []
+    for i in 0..take.scenes.len() {
+        let now: [Layer] = take.scenes[i].layers
+        changes.push(if i == 0 { change([], now) } else { change(take.scenes[i - 1].layers, now) })
+    }
+    push_rows(mut out, "scenes", changes)
+    out.push_str("}\n")
+    out
+}
+
+/// Whether following a layer's parents, or what clips it, leads back to it.
+priv fn circles(known: Map<str, Layer>, id: str) -> bool {
+    for by_clip in [false, true] {
+        let up = id.clone()
+        for _ in 0..known.len() + 1 {
+            let .Some(l) = known.get_view(up) else { break }
+            up = (if by_clip { l.clip } else { l.parent }).clone()
+            if up == id { return true }
+        }
+    }
+    false
+}
+
+pub fn Take.decode(text: str) -> Take fails { Fault } {
+    let file = try { std.json.decode<File>(text)? } catch {
+        e => fail Fault { msg: "it is not a take: ${e.format()}" }
+    }
+    if file.cinema != FORMAT { fail Fault { msg: "it uses take format ${file.cinema}, and this version reads $FORMAT" } }
+    if file.frames.is_empty() || file.scenes.is_empty() { fail Fault { msg: "it has no frames" } }
+    let scenes: Vec<Scene> = Vec.with_capacity(file.scenes.len())
+    let known: Map<str, Layer> = Map.new()
+    let order: Vec<str> = []
+    for c in move file.scenes {
+        if c.order.len() > 0 { order = c.order.clone() }
+        let fresh: Vec<str> = [l.id.clone() for l in c.set]
+        for layer in move c.set { known.insert(layer.id.clone(), move layer) }
+        for id in fresh { if circles(known, id) { fail Fault { msg: "layer `$id` is inside itself" } } }
+        let layers: Vec<Layer> = Vec.with_capacity(order.len())
+        for id in order {
+            let .Some(layer) = known.get_view(id) else { fail Fault { msg: "a scene names layer `$id`, which is never described" } }
+            if layer.style.to_u64() >= file.styles.len() { fail Fault { msg: "layer `$id` uses style ${layer.style}, which does not exist" } }
+            layers.push(layer.to_owned())
+        }
+        scenes.push(Scene { layers: move layers })
+    }
+    let last: u64 = 0
+    for f in file.frames {
+        if f.scene.to_u64() >= scenes.len() || f.t < last { fail Fault { msg: "the frame at ${f.t} ms is out of order or has no scene" } }
+        last = f.t
+    }
+    Take {
+        title: file.title.clone()
+        width: file.width
+        height: file.height
+        duration: file.duration
+        tokens: std.mem.take(mut file.tokens)
+        faces: std.mem.take(mut file.fonts)
+        sheets: std.mem.take(mut file.styles)
+        scenes: move scenes
+        frames: std.mem.take(mut file.frames)
+        events: std.mem.take(mut file.events)
+        gaps: std.mem.take(mut file.gaps)
+    }
+}

@@ -1,0 +1,163 @@
+/// The camera, and the page taken apart in front of it.
+namespace cinema
+
+/// Where the camera is. The default is home: straight on, nothing moved.
+@derive(Copy, Eq)
+pub struct Pose {
+    /// Degrees. Positive yaw turns the page's right edge away, positive pitch its top edge.
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub roll: f64 = 0.0
+    pub zoom: f64 = 1.0
+    /// Pixels between one level of the page and the next.
+    pub spread: f64 = 0.0
+    /// The point it looks at, measured from the middle of the frame.
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    /// How far the finished picture is slid across the frame.
+    pub across: f64 = 0.0
+    pub down: f64 = 0.0
+}
+
+pub fn Pose.is_home(p: Pose) -> bool { p == Pose {} }
+
+/// The pose `t` of the way from `a` to `b`.
+pub fn Pose.toward(a: Pose, b: Pose, t: f64) -> Pose {
+    if t >= 1.0 { return b }
+    Pose {
+        yaw: a.yaw + (b.yaw - a.yaw) * t, pitch: a.pitch + (b.pitch - a.pitch) * t, roll: a.roll + (b.roll - a.roll) * t
+        // Equal steps in size look like equal speed.
+        zoom: a.zoom * (b.zoom / a.zoom).pow(t), spread: a.spread + (b.spread - a.spread) * t
+        x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, across: a.across + (b.across - a.across) * t, down: a.down + (b.down - a.down) * t
+    }
+}
+
+/// How the plane `z` pixels in front of the page looks in a frame `w` by `h`.
+pub fn Pose.lens(p: Pose, z: f64, w: f64, h: f64) -> Lens {
+    if p.is_home() && z == 0.0 { return Lens {} }
+    let rad = std.f64.PI / 180.0
+    let (sy, cy) = ((p.yaw * rad).sin(), (p.yaw * rad).cos())
+    let (sp, cp) = ((p.pitch * rad).sin(), (p.pitch * rad).cos())
+    let (sr, cr) = ((p.roll * rad).sin(), (p.roll * rad).cos())
+    // Turn about the vertical axis, then tip, then roll.
+    let (dx, dy, dz) = (cy, sp * sy, 0.0 - cp * sy)
+    let (ey, ez) = (cp, sp)
+    let (fx, fy, fz) = (sy, 0.0 - sp * cy, cp * cy)
+    // Far enough away that a page fills the view without looking bent. Going in close, it takes a
+    // longer lens and keeps its distance, so nothing ends up behind it.
+    let far = std.f64.max(w, h) * 2.4 * std.f64.max(p.zoom / 2.0, 1.0)
+    let mx = w / 2.0
+    let my = h / 2.0
+    let k = p.zoom
+    let one = Lens {
+        a: (dx * cr - dy * sr) * k, b: (0.0 - ey * sr) * k, c: (fx * cr - fy * sr) * z * k
+        d: (dx * sr + dy * cr) * k, e: ey * cr * k, f: (fx * sr + fy * cr) * z * k
+        g: 0.0 - dz * k / far, h: 0.0 - ez * k / far, i: 1.0 - fz * z * k / far
+    }
+    Lens.move_by(mx + p.across, my + p.down).after(one).after(Lens.move_by(0.0 - mx - p.x, 0.0 - my - p.y))
+}
+
+pub fn is_named(id: str) -> bool { !id.contains("/") }
+
+/// Which layers are surfaces of their own, rather than words or a decoration on one: those the page
+/// named, except for an invisible one that only holds several others. A page that names almost nothing gets
+/// by with every box it paints.
+pub fn sheets(scene: Scene, styles: [Style]) -> Vec<bool> {
+    let index: Map<str, u64> = Map.new()
+    let named: u64 = 0
+    let holds: Vec<u64> = []
+    for i in 0..scene.layers.len() {
+        let l = scene.layers[i]
+        index.insert(l.id.clone(), i)
+        holds.push(0)
+        if !is_named(l.id) { continue }
+        named += 1
+        let up = l.parent.clone()
+        while index.lookup(up) is .Some(at) {
+            if at == i { break }
+            holds[at] += 1
+            up = scene.layers[at].parent.clone()
+        }
+    }
+    let out: Vec<bool> = []
+    for i in 0..scene.layers.len() {
+        let l = scene.layers[i]
+        let paints = styles[l.style.to_u64()].paints()
+        out.push(if named > 3 { is_named(l.id) && (paints || holds[i] < 2) } else { l.lines.is_empty() && l.svg.is_empty() && paints })
+    }
+    out
+}
+
+/// The solid color behind the middle of layer `i`.
+pub fn behind(scene: Scene, styles: [Style], i: u64) -> Color {
+    let l = scene.layers[i]
+    let (x, y) = (l.x + l.w / 2.0, l.y + l.h / 2.0)
+    let at = i
+    while at > 0 {
+        at -= 1
+        let u = scene.layers[at]
+        let fill = styles[u.style.to_u64()].fill
+        if fill.a == 255 && x >= u.x && x < u.x + u.w && y >= u.y && y < u.y + u.h { return fill }
+    }
+    Color { r: 0, g: 0, b: 0, a: 0 }
+}
+
+/// How high each layer is stacked. A surface is one level above the highest thing it covers. Words
+/// and icons float just above the surface they are on, so that they still read as part of it.
+pub fn levels(scene: Scene, styles: [Style]) -> Vec<f64> {
+    let sheet = sheets(scene, styles)
+    let out: Vec<f64> = Vec.with_capacity(scene.layers.len())
+    for i in 0..scene.layers.len() {
+        let l = scene.layers[i]
+        let top: f64 = 0.0
+        for j in 0..i {
+            let u = scene.layers[j]
+            if out[j] <= top || l.x >= u.x + u.w || u.x >= l.x + l.w || l.y >= u.y + u.h || u.y >= l.y + l.h { continue }
+            if u.lines.is_empty() || !sheet[i] { top = out[j] }
+        }
+        out.push(if i == 0 { 0.0 } else if sheet[i] { top.floor() + 1.0 } else { top + 0.06 })
+    }
+    out
+}
+
+/// Back to front by height. A half-transparent group stays together, since it fades as one.
+pub fn paint_order(scene: Scene, styles: [Style], heights: [f64]) -> Vec<u64> {
+    let index: Map<str, u64> = Map.new()
+    let roots: Vec<u64> = []
+    for i in 0..scene.layers.len() {
+        let l = scene.layers[i]
+        let own = if styles[l.style.to_u64()].opacity < 1.0 { i } else { std.u64.MAX }
+        let above = if index.lookup(l.parent) is .Some(p) { roots[p] } else { std.u64.MAX }
+        roots.push(if above == std.u64.MAX { own } else { above })
+        index.insert(l.id.clone(), i)
+    }
+    let order: Vec<u64> = [i for i in 0..scene.layers.len()]
+    for i in order { if roots[i] == std.u64.MAX { roots[i] = i } }
+    order.sort_by { a, b =>
+        if roots[a] != roots[b] {
+            return if heights[roots[a]] == heights[roots[b]] { roots[a].cmp(roots[b]) } else { if heights[roots[a]] < heights[roots[b]] { .Less } else { .Greater } }
+        }
+        if heights[a] == heights[b] { a.cmp(b) } else { if heights[a] < heights[b] { .Less } else { .Greater } }
+    }
+    order
+}
+
+/// The same view, sized and slid so that everything on the page is in the frame with `margin` to
+/// spare. `corners` are points of the page with their heights.
+pub fn Pose.framed(p: Pose, corners: [(f64, f64, f64)], w: f64, h: f64, margin: f64) -> Pose {
+    let out = p
+    for _ in 0..4u32 {
+        let lo: (f64, f64) = (1e9, 1e9)
+        let hi: (f64, f64) = (-1e9, -1e9)
+        for c in corners {
+            let q = out.lens(c.2, w, h).apply(c.0, c.1)
+            lo = (std.f64.min(lo.0, q.0), std.f64.min(lo.1, q.1))
+            hi = (std.f64.max(hi.0, q.0), std.f64.max(hi.1, q.1))
+        }
+        let k = std.f64.min((w - margin * 2.0) / std.f64.max(hi.0 - lo.0, 1.0), (h - margin * 2.0) / std.f64.max(hi.1 - lo.1, 1.0))
+        out.zoom = std.f64.clamp(out.zoom * k, 0.05, 20.0)
+        out.across = (out.across + w / 2.0 - (lo.0 + hi.0) / 2.0) * k
+        out.down = (out.down + h / 2.0 - (lo.1 + hi.1) / 2.0) * k
+    }
+    out
+}

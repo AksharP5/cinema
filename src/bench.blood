@@ -1,0 +1,48 @@
+/// `blood bench` measures the parts of a render. See docs/performance.md.
+namespace cinema
+
+/// A page's worth of layers at one moment, without needing a recorded take.
+priv fn stage_set(mut take: Take) {
+    take.sheets = [
+        [Rule { p: "background-color", v: "rgb(12, 13, 16)" }],
+        [Rule { p: "background-color", v: "rgb(27, 30, 36)" }, Rule { p: "border-top-left-radius", v: "8px" }, Rule { p: "border-top-right-radius", v: "8px" }, Rule { p: "border-bottom-right-radius", v: "8px" }, Rule { p: "border-bottom-left-radius", v: "8px" }, Rule { p: "box-shadow", v: "rgba(0, 0, 0, 0.4) 0px 8px 24px 0px" }],
+    ]
+    let layers: Vec<Layer> = [Layer { id: "page", x: 0.0, y: 0.0, w: 1440.0, h: 900.0, style: 0 }]
+    for i in 0..60u64 {
+        layers.push(Layer { id: "card-$i", parent: "page", x: (i % 6).to_f32() * 236.0 + 16.0, y: (i / 6).to_f32() * 86.0 + 16.0, w: 220.0, h: 70.0, style: 1 })
+    }
+    take.scenes = [Scene { layers: move layers }]
+}
+
+priv fn paint(mut b: std.perf.Bencher, pose: Pose) -> u64 {
+    let take = Take { width: 1440, height: 900 }
+    stage_set(mut take)
+    let styles = take.styles()
+    let scene = take.scenes[0]
+    let assets = Assets { fonts: [], faces: [], pictures: Map.new() }
+    let p = Painter.new(1440, 900)
+    let order: Vec<u64> = [i for i in 0..scene.layers.len()]
+    let apart = !pose.is_home()
+    let looks: Vec<Look> = [Look { lens: pose.lens(if i == 0 { 0.0 } else { pose.spread }, 1440.0, 900.0), lift: if apart { 1.0 } else { 0.0 }, sheet: apart } for i in 0..scene.layers.len()]
+    while b.step() { p.scene(assets, scene, styles, Seat {}, order, looks) }
+    p.canvas.px[0].to_u64()
+}
+
+/// 60 shadowed cards on a 1440x900 page, seen flat.
+pub fn bench_flat(mut b: std.perf.Bencher) -> u64 { paint(mut b, Pose {}) }
+
+/// The same page taken apart and turned.
+pub fn bench_apart(mut b: std.perf.Bencher) -> u64 { paint(mut b, Pose { yaw: -30.0, pitch: 20.0, zoom: 0.9, spread: 60.0 }) }
+
+/// One shape the size of the window.
+pub fn bench_fill(mut b: std.perf.Bencher) -> u64 {
+    let c = Canvas.new(1440, 900)
+    let m = Mask.new(1440, 900)
+    let clip = Clip.all(c)
+    while b.step() {
+        m.line(1440.0, 0.0, 1440.0, 900.0)
+        m.line(0.0, 900.0, 0.0, 0.0)
+        c.fill(mut m, .Solid(0x80102030), [], clip)
+    }
+    c.px[0].to_u64()
+}

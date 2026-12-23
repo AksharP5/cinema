@@ -1,0 +1,252 @@
+/// Variable fonts: one file that holds every weight. Each outline is stored once, with lists of how
+/// far its points move toward the extremes.
+namespace cinema
+
+/// What a variable font needs to draw one of its weights.
+pub struct Variation {
+    /// Where each axis stands, from -1 to 1, with 0 the shape stored in full.
+    at: Vec<f64>
+    gvar: u64
+    hvar: u64
+}
+
+priv fn fixed_at(b: [u8], at: u64) -> f64 { i16_at(b, at).to_f64() + u16_at(b, at + 2).to_f64() / 65536.0 }
+
+/// Whether the font has a different cut for each letter size.
+pub fn has_sizes(b: [u8]) -> bool {
+    let fvar = table(b, 0, "fvar")
+    if fvar == 0 { return false }
+    for i in 0..u16_at(b, fvar + 8).to_u64() { if u32_at(b, fvar + u16_at(b, fvar + 4).to_u64() + i * u16_at(b, fvar + 10).to_u64()) == OPSZ { return true } }
+    false
+}
+
+priv const WGHT: u32 = 0x77676874
+priv const OPSZ: u32 = 0x6f70737a
+
+/// The variation that gives `weight` and the cut for `letters`, or `.None` when the font has only the one it was drawn in.
+pub fn read_variation(b: [u8], base: u64, weight: f64, letters: f64) -> Option<Variation> {
+    let fvar = table(b, base, "fvar")
+    let gvar = table(b, base, "gvar")
+    if fvar == 0 || gvar == 0 { return .None }
+    let axes = fvar + u16_at(b, fvar + 4).to_u64()
+    let size = u16_at(b, fvar + 10).to_u64()
+    let at: Vec<f64> = []
+    let bend = table(b, base, "avar")
+    let map = bend + 8
+    for i in 0..u16_at(b, fvar + 8).to_u64() {
+        let axis = axes + i * size
+        let (low, middle, high) = (fixed_at(b, axis + 4), fixed_at(b, axis + 8), fixed_at(b, axis + 12))
+        let kind = u32_at(b, axis)
+        let ask = if kind == WGHT { weight } else if kind == OPSZ && letters > 0.0 { letters } else { middle }
+        let want = if low <= high { std.f64.clamp(ask, low, high) } else { middle }
+        let v = if want < middle { (want - middle) / (middle - low) } else if want > middle { (want - middle) / (high - middle) } else { 0.0 }
+        if bend != 0 {
+            // The designer's own idea of how evenly the weights are spaced.
+            let count = u16_at(b, map).to_u64()
+            for k in 1..count {
+                let (x0, x1) = (fraction_at(b, map + 2 + (k - 1) * 4), fraction_at(b, map + 2 + k * 4))
+                if v < x0 || v > x1 || x1 <= x0 { continue }
+                let (y0, y1) = (fraction_at(b, map + 4 + (k - 1) * 4), fraction_at(b, map + 4 + k * 4))
+                v = y0 + (y1 - y0) * (v - x0) / (x1 - x0)
+                break
+            }
+            map += 2 + count * 4
+        }
+        at.push(v)
+    }
+    if (for v in at { if v != 0.0 { break false } } else { true }) { return .None }
+    .Some(Variation { at: move at, gvar, hvar: table(b, base, "HVAR") })
+}
+
+/// How strongly a master that covers `start` to `end` and is fullest at `peak` applies at `v`.
+priv fn pull(v: f64, start: f64, peak: f64, end: f64) -> f64 {
+    if peak == 0.0 || start > peak || peak > end || (start < 0.0 && end > 0.0) || v == peak { return 1.0 }
+    if v <= start || v >= end { return 0.0 }
+    if v < peak { (v - start) / (peak - start) } else { (end - v) / (end - peak) }
+}
+
+/// How much wider or narrower a glyph is at this weight, in font units.
+pub fn Variation.widen(v: Variation, b: [u8], glyph: u32) -> f64 {
+    if v.hvar == 0 { return 0.0 }
+    let store = v.hvar + u32_at(b, v.hvar + 4).to_u64()
+    let map = u32_at(b, v.hvar + 8).to_u64()
+    let outer: u64 = 0
+    let inner = glyph.to_u64()
+    if map != 0 {
+        let m = v.hvar + map
+        let form = u8_at(b, m + 1)
+        let wide = ((form >> 4 & 3) + 1).to_u64()
+        let long = u8_at(b, m) == 1
+        let count = if long { u32_at(b, m + 2) } else { u16_at(b, m + 2) }.to_u64()
+        let entry = m + (if long { 6u64 } else { 4 }) + std.num.min(inner, count.saturating_sub(1)) * wide
+        let packed: u32 = 0
+        for k in 0..wide { packed = packed << 8 | u8_at(b, entry + k) }
+        let bits = (form & 15) + 1
+        outer = (packed >> bits).to_u64()
+        inner = (packed & ((1u32 << bits) - 1)).to_u64()
+    }
+    v.shift(b, store, outer, inner)
+}
+
+/// How far one stored number moves at this weight.
+pub fn Variation.shift(v: Variation, b: [u8], store: u64, outer: u64, inner: u64) -> f64 {
+    if outer >= u16_at(b, store + 6).to_u64() { return 0.0 }
+    let regions = store + u32_at(b, store + 2).to_u64()
+    let axes = u16_at(b, regions).to_u64()
+    let data = store + u32_at(b, store + 8 + outer * 4).to_u64()
+    if inner >= u16_at(b, data).to_u64() { return 0.0 }
+    let words = u16_at(b, data + 2).to_u64()
+    let columns = u16_at(b, data + 4).to_u64()
+    if words > columns { return 0.0 }
+    let row = data + 6 + columns * 2 + inner * (columns + words)
+    let sum: f64 = 0.0
+    for c in 0..columns {
+        let area = regions + 4 + u16_at(b, data + 6 + c * 2).to_u64() * axes * 6
+        let k: f64 = 1.0
+        for a in 0..std.num.min(axes, v.at.len()) { k *= pull(v.at[a], fraction_at(b, area + a * 6), fraction_at(b, area + a * 6 + 2), fraction_at(b, area + a * 6 + 4)) }
+        let delta = if c < words { i16_at(b, row + c * 2) } else { signed_byte(u8_at(b, row + words * 2 + c - words)) }
+        sum += k * delta.to_f64()
+    }
+    sum
+}
+
+priv fn signed_byte(v: u32) -> i32 { if v > 127 { v.to_i32() - 256 } else { v.to_i32() } }
+
+/// A list of point numbers, or `.None` for every point.
+priv fn point_list(b: [u8], mut at: u64) -> Option<Vec<u64>> {
+    let count = u8_at(b, at).to_u64()
+    at += 1
+    if count == 0 { return .None }
+    if count & 128 != 0 {
+        count = (count & 127) << 8 | u8_at(b, at).to_u64()
+        at += 1
+    }
+    let out: Vec<u64> = []
+    let last: u64 = 0
+    while out.len() < count && at < b.len() {
+        let run = u8_at(b, at)
+        at += 1
+        for _ in 0..(run & 127) + 1 {
+            last += if run & 128 != 0 { u16_at(b, at) } else { u8_at(b, at) }.to_u64()
+            at += if run & 128 != 0 { 2u64 } else { 1 }
+            out.push(last)
+        }
+    }
+    .Some(move out)
+}
+
+priv fn delta_list(b: [u8], mut at: u64, count: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(count)
+    while out.len() < count && at < b.len() {
+        let run = u8_at(b, at)
+        at += 1
+        for _ in 0..(run & 63) + 1 {
+            if run & 128 != 0 {
+                out.push(0.0)
+            } else if run & 64 != 0 {
+                out.push(i16_at(b, at).to_f64())
+                at += 2
+            } else {
+                out.push(signed_byte(u8_at(b, at)).to_f64())
+                at += 1
+            }
+        }
+    }
+    while out.len() < count { out.push(0.0) }
+    out
+}
+
+/// Moves a glyph's points to where they are at this weight. `ends` is the last point of each
+/// contour; the parts of a compound glyph have none.
+pub fn Variation.bend(v: Variation, b: [u8], glyph: u32, ends: [u64], mut xs: Vec<f64>, mut ys: Vec<f64>) {
+    let g = v.gvar
+    let axes = u16_at(b, g + 4).to_u64()
+    let i = glyph.to_u64()
+    if axes != v.at.len() || glyph >= u16_at(b, g + 12) { return }
+    let (from, to) = if u16_at(b, g + 14) & 1 != 0 { (u32_at(b, g + 20 + i * 4).to_u64(), u32_at(b, g + 24 + i * 4).to_u64()) } else {
+        (u16_at(b, g + 20 + i * 2).to_u64() * 2, u16_at(b, g + 22 + i * 2).to_u64() * 2)
+    }
+    if to <= from { return }
+    let start = g + u32_at(b, g + 16).to_u64() + from
+    let tuples = u16_at(b, start)
+    let body = start + u16_at(b, start + 2).to_u64()
+    // Four more points past the outline carry the glyph's sides, which HVAR already gave.
+    let total = xs.len() + 4
+    let common: Option<Vec<u64>> = if tuples & 0x8000 != 0 { point_list(b, mut body) } else { .None }
+    let (x0, y0) = (xs.clone(), ys.clone())
+    let head = start + 4
+    for _ in 0..tuples & 0xfff {
+        let size = u16_at(b, head).to_u64()
+        let kind = u16_at(b, head + 2)
+        head += 4
+        let peak = if kind & 0x8000 != 0 { head } else { g + u32_at(b, g + 8).to_u64() + (kind & 0xfff).to_u64() * axes * 2 }
+        if kind & 0x8000 != 0 { head += axes * 2 }
+        let range = head
+        if kind & 0x4000 != 0 { head += axes * 4 }
+        let k: f64 = 1.0
+        for a in 0..axes {
+            let top = fraction_at(b, peak + a * 2)
+            let (low, high) = if kind & 0x4000 != 0 { (fraction_at(b, range + a * 2), fraction_at(b, range + (axes + a) * 2)) } else { (std.f64.min(top, 0.0), std.f64.max(top, 0.0)) }
+            k *= pull(v.at[a], low, top, high)
+        }
+        let at = body
+        body += size
+        if k == 0.0 { continue }
+        let points = if kind & 0x2000 != 0 { point_list(b, mut at) } else { common.clone() }
+        let count = if points is .Some(list) { list.len() } else { total }
+        let dx = delta_list(b, mut at, count)
+        let dy = delta_list(b, mut at, count)
+        if points is .Some(list) {
+            let moved: Vec<Option<(f64, f64)>> = Vec.filled(xs.len(), .None)
+            for n in 0..count { if list[n] < moved.len() { moved[list[n]] = .Some((dx[n], dy[n])) } }
+            let first: u64 = 0
+            for last in ends {
+                follow(x0, y0, first, last, mut moved)
+                first = last + 1
+            }
+            for n in 0..xs.len() {
+                if moved[n] is .Some(d) {
+                    xs[n] += d.0 * k
+                    ys[n] += d.1 * k
+                }
+            }
+        } else {
+            for n in 0..xs.len() {
+                xs[n] += dx[n] * k
+                ys[n] += dy[n] * k
+            }
+        }
+    }
+}
+
+/// Points a master says nothing about go along with the nearest ones before and after them.
+priv fn follow(xs: [f64], ys: [f64], first: u64, last: u64, mut moved: Vec<Option<(f64, f64)>>) {
+    if last < first || last >= moved.len() { return }
+    let known: Vec<u64> = [i for i in first..last + 1 if moved[i] is .Some(_)]
+    if known.is_empty() { return }
+    for i in first..last + 1 {
+        if moved[i] is .Some(_) { continue }
+        let before = known[known.len() - 1]
+        let after = known[0]
+        for n in known {
+            if n < i { before = n }
+        }
+        for n in known {
+            if n > i {
+                after = n
+                break
+            }
+        }
+        let a = moved[before] ?? continue
+        let c = moved[after] ?? continue
+        moved[i] = .Some((between(xs[i], xs[before], xs[after], a.0, c.0), between(ys[i], ys[before], ys[after], a.1, c.1)))
+    }
+}
+
+priv fn between(v: f64, a: f64, b: f64, da: f64, db: f64) -> f64 {
+    if a == b { return if da == db { da } else { 0.0 } }
+    let (lo, hi, dlo, dhi) = if a < b { (a, b, da, db) } else { (b, a, db, da) }
+    if v <= lo { return dlo }
+    if v >= hi { return dhi }
+    dlo + (dhi - dlo) * (v - lo) / (hi - lo)
+}

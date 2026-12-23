@@ -1,0 +1,99 @@
+/// Glyphs that change because of their neighbors: ligatures such as "ffl", and the alternates a
+/// font swaps in to suit what is on either side.
+namespace cinema
+
+@derive(Copy)
+priv struct Substitution { ligature: bool, lookup: u64 }
+
+/// The lookups behind the features browsers turn on by themselves, in the order the font wants.
+pub fn substitutions(b: [u8], gsub: u64) -> Vec<Substitution> {
+    let out: Vec<Substitution> = []
+    if gsub == 0 { return out }
+    let features = gsub + u16_at(b, gsub + 6).to_u64()
+    let lookups = gsub + u16_at(b, gsub + 8).to_u64()
+    let wanted: Map<u32, bool> = Map.new()
+    for i in 0..u16_at(b, features).to_u64() {
+        let record = features + 2 + i * 6
+        let tag = u32_at(b, record)
+        let ligature = tag == 0x6c696761 || tag == 0x636c6967
+        if !ligature && tag != 0x63616c74 && tag != 0x726c6967 { continue }
+        let feature = features + u16_at(b, record + 4).to_u64()
+        for k in 0..u16_at(b, feature + 2).to_u64() { wanted.insert(u16_at(b, feature + 4 + k * 2), ligature) }
+    }
+    for i in 0..u16_at(b, lookups) {
+        if wanted.lookup(i) is .Some(ligature) { out.push(Substitution { ligature, lookup: lookups + u16_at(b, lookups + 2 + i.to_u64() * 2).to_u64() }) }
+    }
+    out
+}
+
+/// Applies the font's substitutions. Letters set apart on purpose are not joined.
+pub fn Font.shape(f: Font, mut glyphs: Vec<u32>, joined: bool) {
+    for s in f.swaps {
+        if s.ligature && !joined { continue }
+        let i: u64 = 0
+        while i < glyphs.len() { i += std.num.max(f.substitute(s.lookup, mut glyphs, i, 0), 1) }
+    }
+}
+
+/// Tries one lookup at one place. Returns how many glyphs it dealt with, or 0 if it does not apply.
+priv fn Font.substitute(f: Font, lookup: u64, mut glyphs: Vec<u32>, i: u64, depth: u32) -> u64 {
+    if depth > 4 { return 0 }
+    let b: [u8] = f.data
+    for k in 0..u16_at(b, lookup + 4).to_u64() {
+        let kind = u16_at(b, lookup)
+        let sub = lookup + u16_at(b, lookup + 6 + k * 2).to_u64()
+        if kind == 7 {
+            kind = u16_at(b, sub + 2)
+            sub += u32_at(b, sub + 4).to_u64()
+        }
+        let format = u16_at(b, sub)
+        if kind == 6 && format == 3 {
+            let used = f.in_context(sub, mut glyphs, i, depth)
+            if used > 0 { return used }
+            continue
+        }
+        if kind != 1 && kind != 4 { continue }
+        let place = covered(b, sub + u16_at(b, sub + 2).to_u64(), glyphs[i]) ?? continue
+        if kind == 1 {
+            glyphs[i] = if format == 1 { (glyphs[i] + u16_at(b, sub + 4)) & 0xffff } else { u16_at(b, sub + 6 + place * 2) }
+            return 1
+        }
+        let set = sub + u16_at(b, sub + 6 + place * 2).to_u64()
+        for n in 0..u16_at(b, set).to_u64() {
+            let one = set + u16_at(b, set + 2 + n * 2).to_u64()
+            let parts = u16_at(b, one + 2).to_u64()
+            if parts == 0 || i + parts > glyphs.len() { continue }
+            if !(for p in 1..parts { if glyphs[i + p] != u16_at(b, one + 2 + p * 2) { break false } } else { true }) { continue }
+            glyphs[i] = u16_at(b, one)
+            for _ in 1..parts { let _ = try glyphs.remove(i + 1) }
+            return 1
+        }
+    }
+    0
+}
+
+/// A substitution that depends on what comes before and after.
+priv fn Font.in_context(f: Font, sub: u64, mut glyphs: Vec<u32>, i: u64, depth: u32) -> u64 {
+    let b: [u8] = f.data
+    let at = sub + 2
+    let before = u16_at(b, at).to_u64()
+    if before > i { return 0 }
+    for k in 0..before { if covered(b, sub + u16_at(b, at + 2 + k * 2).to_u64(), glyphs[i - 1 - k]) is .None { return 0 } }
+    at += 2 + before * 2
+    let middle = u16_at(b, at).to_u64()
+    if middle == 0 || i + middle > glyphs.len() { return 0 }
+    for k in 0..middle { if covered(b, sub + u16_at(b, at + 2 + k * 2).to_u64(), glyphs[i + k]) is .None { return 0 } }
+    at += 2 + middle * 2
+    let after = u16_at(b, at).to_u64()
+    if i + middle + after > glyphs.len() { return 0 }
+    for k in 0..after { if covered(b, sub + u16_at(b, at + 2 + k * 2).to_u64(), glyphs[i + middle + k]) is .None { return 0 } }
+    at += 2 + after * 2
+    let lookups = f.lookups
+    let long = glyphs.len()
+    for k in 0..u16_at(b, at).to_u64() {
+        let spot = i + u16_at(b, at + 2 + k * 4).to_u64()
+        let inner = lookups + u16_at(b, lookups + 2 + u16_at(b, at + 4 + k * 4).to_u64() * 2).to_u64()
+        if spot < glyphs.len() { let _ = f.substitute(inner, mut glyphs, spot, depth + 1) }
+    }
+    std.num.max(middle.saturating_sub(long - glyphs.len()), 1)
+}
