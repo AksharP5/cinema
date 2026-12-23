@@ -36,3 +36,7 @@ jobs:
           ./cinema capture examples/tracker/index.html --steps examples/tracker/offline.steps --reference -o examples/tracker/offline.take
           ./cinema check examples/tracker/offline.take --max 0.5
           ./cinema render examples/tracker/offline.film -o demo.mp4
+          for page in gallery settings; do
+            ./cinema capture examples/$page/index.html --steps examples/$page/$page.steps --reference -o examples/$page/$page.take
+            ./cinema check examples/$page/$page.take --max 1
+          done
