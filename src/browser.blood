@@ -94,7 +94,7 @@ priv fn Browser.prepare(mut b: Browser, width: u32, height: u32) fails { Fault }
     let target = b.text("Target.createTarget", "{\"url\":\"about:blank\"}", "targetId")?
     b.session = b.text("Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}", "sessionId")?
     b.call("Page.enable", "{}")?
-    b.call("Emulation.setDeviceMetricsOverride", "{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":1,\"mobile\":false}")?
+    let _ = b.call("Emulation.setDeviceMetricsOverride", "{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":1,\"mobile\":false}")?
 }
 
 /// Stops the browser and deletes its profile.
