@@ -1,0 +1,4 @@
+# Everything on this page is something a browser draws in its own way.
+wait 300
+click night
+wait 700

@@ -20,8 +20,9 @@ test "a shadow list splits outside its color functions" {
 test "a gradient keeps its angle and spreads stops that have no position" {
     let .Some(g) = parse_gradient("linear-gradient(90deg, rgb(0, 0, 0), rgb(9, 9, 9), rgb(255, 255, 255) 80%)") else { assert false; return }
     assert g.angle == 90.0 && g.stops.len() == 3
-    assert g.stops[1].at == 0.5 && g.stops[2].at == 0.8
-    assert parse_gradient("radial-gradient(red, blue)") is .None
+    assert (g.stops[1].at - 0.4).abs() < 0.001 && g.stops[2].at == 0.8
+    // Everything else is the browser's to draw.
+    for other in ["radial-gradient(red, blue)", "linear-gradient(red 10px, blue)", "linear-gradient(red, blue), linear-gradient(blue, red)"] { assert parse_gradient(other) is .None }
 }
 
 test "a border needs a style, and rotation is not upright" {

@@ -33,6 +33,13 @@ pub struct Layer {
     @std.Json(omit_empty: true) pub svg: str = ""
     /// An image file inside the take.
     @std.Json(omit_empty: true) pub image: str = ""
+    /// A picture of the box's own background and borders, when only the browser can draw them.
+    @std.Json(omit_empty: true) pub print: str = ""
+    /// Where a rotated, skewed or 3D layer's corners really are, as x and y clockwise from the top
+    /// left. `x`, `y`, `w`, `h` and the lines then say how it would lie untransformed.
+    @std.Json(omit_empty: true) pub corners: Vec<f32> = []
+    /// The layer whose box a gradient that fills this text runs across.
+    @std.Json(omit_empty: true) pub ink: str = ""
 }
 
 /// Everything on the page at one moment, back to front.
@@ -87,6 +94,8 @@ pub struct Take {
     pub scenes: Vec<Scene> = []
     pub frames: Vec<Frame> = []
     pub events: Vec<Event> = []
+    /// Words kept as pictures, because no font in the take can set them.
+    pub casts: Vec<Cast> = []
     /// What the capture met and could not record faithfully.
     pub gaps: Vec<str> = []
 }
@@ -110,6 +119,7 @@ priv struct File {
     gaps: Vec<str> = []
     styles: Vec<Vec<Rule>> = []
     events: Vec<Event> = []
+    casts: Vec<Cast> = []
     frames: Vec<Frame>
     scenes: Vec<Change>
 }
@@ -185,6 +195,7 @@ pub fn Take.encode(take: Take) -> std.bytes.Bytes {
     push_rows(mut out, "gaps", take.gaps)
     push_rows(mut out, "styles", take.sheets)
     push_rows(mut out, "events", take.events)
+    if take.casts.len() > 0 { push_rows(mut out, "casts", take.casts) }
     push_rows(mut out, "frames", take.frames)
     let changes: Vec<Change> = []
     for i in 0..take.scenes.len() {
@@ -247,6 +258,7 @@ pub fn Take.decode(text: str) -> Take fails { Fault } {
         scenes: move scenes
         frames: std.mem.take(mut file.frames)
         events: std.mem.take(mut file.events)
+        casts: std.mem.take(mut file.casts)
         gaps: std.mem.take(mut file.gaps)
     }
 }

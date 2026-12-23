@@ -14,6 +14,8 @@ pub struct DomNodes {
     pub attributes: Vec<Vec<i64>>
     pub pseudo_type: Rare = Rare {}
     @std.Json(rename: "currentSourceURL") pub source: Rare = Rare {}
+    /// Which document an embedded page shows.
+    pub content_document_index: Rare = Rare {}
 }
 
 @derive(std.Json)
@@ -48,16 +50,33 @@ pub struct DomPage {
 @derive(std.Json)
 pub struct Snapshot { pub documents: Vec<DomPage>, pub strings: Vec<str> }
 
-/// One form field, in the order the page holds them.
+/// Something whose content the layout report leaves out: a form field, a canvas or a video. Lines
+/// and the cursor are measured from its top left corner, before any transform.
 @derive(std.Json)
 pub struct Field {
+    pub tag: str = ""
+    /// Its box on screen, which tells it apart from its neighbors.
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
     pub lines: Vec<TextLine> = []
     pub color: str = ""
     pub fade: f32 = 1.0
     /// Where the text cursor stands, or -1.
     pub caret: f32 = -1.0
-    /// The kind of control, when the browser draws it itself.
+    /// The box of selected text on each line it touches.
+    pub pick: Vec<Vec<f32>> = []
+    /// The line the cursor is on.
+    pub row: u64 = 0
+    /// What the browser draws of the control itself: `all` of it, or only a `mark` such as the arrow
+    /// of a select.
     pub native: str = ""
+    /// 1 under the pointer, 2 while pressed.
+    pub hot: u32 = 0
+    /// The picture it shows: an address, then the file it went to.
+    pub shot: str = ""
+    pub key: u64 = 0
 }
 
 @derive(std.Json)
@@ -65,41 +84,68 @@ pub struct Form {
     pub focused: bool = false
     pub caret: str = ""
     pub fields: Vec<Field> = []
+    /// Boxes of selected text outside fields, and the color behind them.
+    pub picks: Vec<Vec<f32>> = []
+    pub pick: str = ""
+    /// The color of selected text itself.
+    @std.Json(rename: "pickInk") pub pick_ink: str = ""
 }
 
 /// Properties the capture needs but a take does not keep.
 priv const EXTRA: [str; 26] = [
     "transform", "scale", "rotate", "visibility", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin",
-    "fill-rule", "fill-opacity", "stroke-opacity", "display", "cursor", "background-clip", "text-align",
+    "fill-rule", "fill-opacity", "stroke-opacity", "display", "backface-visibility", "background-clip", "text-align",
     "padding-top", "padding-right", "padding-bottom", "padding-left", "object-fit",
-    "filter", "backdrop-filter", "clip-path", "mask-image", "mix-blend-mode",
+    "object-position", "background-size", "background", "mask", "border-image",
 ]
 priv const TRANSFORM: u64 = PROPERTIES.len()
 priv const VISIBILITY: u64 = TRANSFORM + 3
 priv const PAINT: u64 = TRANSFORM + 4
+priv const DISPLAY: u64 = TRANSFORM + 12
+priv const BACKFACE: u64 = TRANSFORM + 13
 priv const BACKGROUND_CLIP: u64 = TRANSFORM + 14
 priv const TEXT_ALIGN: u64 = TRANSFORM + 15
-/// The four paddings, then `object-fit`.
+/// The four paddings, then how a picture fits and where it sits.
 priv const CONTENT: u64 = TRANSFORM + 16
-/// Effects that are only noticed, so that a capture can say it left them out.
-priv const EFFECTS: u64 = TRANSFORM + 21
+priv const BACKGROUND_SIZE: u64 = TRANSFORM + 22
+/// Whole backgrounds, masks and border images, for the browser to draw.
+priv const BACKGROUND: u64 = TRANSFORM + 23
+priv const MASK: u64 = TRANSFORM + 24
+priv const BORDER_IMAGE: u64 = TRANSFORM + 25
 priv const COLOR: u64 = 0
-priv const TEXT_PROPERTIES: u64 = 7
-priv const FILL: u64 = 7
-priv const FILL_IMAGE: u64 = 8
+priv const FILL_IMAGE: u64 = 11
+priv const OPACITY: u64 = 29
+priv const FILTER: u64 = 35
+priv const CLIP_PATH: u64 = 37
+priv const MASK_IMAGE: u64 = 38
 
 /// The properties to ask the browser for, as a JSON list.
 pub fn snapshot_params() -> str {
-    let names: Vec<str> = [p.clone() for p in PROPERTIES]
+    let names: Vec<str> = [p.0.clone() for p in PROPERTIES]
     for e in EXTRA { names.push(e.clone()) }
     "{\"computedStyles\":${std.json.encode(names)},\"includePaintOrder\":true}"
 }
 
 /// A web font or local font a layer needs, with a node that uses it.
-pub struct FontUse { pub family: str, pub weight: u32, pub italic: bool, pub size: f32, pub node: u64 }
+pub struct FontUse { pub family: str, pub weight: u32, pub italic: bool, pub size: f32, pub node: u64
+    /// Whether its text has plain letters, which any style's first choice of font can set.
+    pub sure: bool
+}
 
 /// An image a layer shows, by address.
-pub struct ImageUse { pub url: str, pub file: str }
+pub struct ImageUse { pub url: str, pub file: str, pub w: u32, pub h: u32 }
+
+/// Something for the browser to draw by itself on an empty page: `html`, `w` by `h` CSS pixels.
+pub struct Negative { pub html: str, pub w: u32, pub h: u32, pub file: str }
+
+/// A node whose markup has to be asked for before it can be drawn, because only the page knows what
+/// state it is in. The layer's `print` holds its place in the list until then.
+/// `face` says what comes along of its background and borders, as `SITTING` explains.
+pub struct Sitter { pub node: u64, pub w: u32, pub h: u32, pub face: str }
+
+/// Where transforms put a node: its untransformed size and its corners on screen, or for a node
+/// that is text, the corners of each line.
+pub struct Turned { pub w: f64, pub h: f64, pub corners: Vec<Vec<f64>> }
 
 /// What the recorder remembers between snapshots.
 pub struct Naming {
@@ -108,6 +154,9 @@ pub struct Naming {
     priv font_keys: Set<str> = Set.new()
     priv image_ids: Map<str, u64> = Map.new()
     priv gap_set: Set<str> = Set.new()
+    priv print_files: Map<str, str> = Map.new()
+    pub negatives: Vec<Negative> = []
+    pub sitters: Vec<Sitter> = []
     pub fonts: Vec<FontUse> = []
     pub images: Vec<ImageUse> = []
     /// Whether any text was left out for being private.
@@ -198,6 +247,16 @@ pub fn Naming.gap(mut n: Naming, mut take: Take, what: str) {
     if n.gap_set.insert(what.clone()) { take.gaps.push(what.clone()) }
 }
 
+/// The file that will hold a picture of `html`, asking for it to be made if it is new.
+pub fn Naming.print(mut n: Naming, html: str, w: u32, h: u32) -> str {
+    let key = "$w $h $html"
+    if n.print_files.lookup(key) is .Some(file) { return file }
+    let file = "prints/${n.print_files.len()}.png"
+    n.print_files.insert(key, file.clone())
+    n.negatives.push(Negative { html: html.clone(), w, h, file: file.clone() })
+    file
+}
+
 /// The index of a style sheet holding these rules, adding it if it is new.
 pub fn Naming.sheet(mut n: Naming, mut take: Take, move rules: Vec<Rule>) -> u32 {
     let key = std.json.encode(rules)
@@ -209,11 +268,13 @@ pub fn Naming.sheet(mut n: Naming, mut take: Take, move rules: Vec<Rule>) -> u32
 }
 
 /// Asks for the font these rules call for, once.
-priv fn Naming.want_font(mut n: Naming, rules: [Rule], node: u64) {
+priv fn Naming.want_font(mut n: Naming, rules: [Rule], lines: [TextLine], node: u64) {
+    let sure = false
+    for line in lines { for c in line.text.chars() { if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { sure = true } } }
     let s = Style {}
     for r in rules { s.set(r.p, r.v) }
-    if n.font_keys.insert("${s.family}|${s.weight}|${s.italic}|${s.size}") {
-        n.fonts.push(FontUse { family: s.family.clone(), weight: s.weight, italic: s.italic, size: s.size, node })
+    if n.font_keys.insert("${s.family}|${s.weight}|${s.italic}|${s.size}|$sure") {
+        n.fonts.push(FontUse { family: s.family.clone(), weight: s.weight, italic: s.italic, size: s.size, node, sure })
     }
 }
 
@@ -223,8 +284,9 @@ priv const GEOMETRY: [str; 17] = [
 ]
 
 /// The markup of an inline SVG with every shape's resolved paint written on it. A paint equal to
-/// the element's text color stays `currentColor`, so a theme can still change it.
-priv fn Reader.vector(r: Reader, node: u64, of_node: Map<u64, u64>, mut n: Naming, mut take: Take) -> str {
+/// the element's text color stays `currentColor`, so a theme can still change it. Answers `.None`
+/// for a drawing that uses more than plain shapes.
+priv fn Reader.vector(r: Reader, node: u64, of_node: Map<u64, u64>) -> Option<str> {
     let out = "<svg xmlns=\"http://www.w3.org/2000/svg\""
     let view_box = r.attribute(node, "viewBox")
     if view_box.is_empty() {
@@ -256,40 +318,64 @@ priv fn Reader.vector(r: Reader, node: u64, of_node: Map<u64, u64>, mut n: Namin
             for k in PAINT..PAINT + 8 {
                 let name = EXTRA[k - TRANSFORM]
                 let v = r.style(item, k).to_owned()
-                if v.starts_with("url(") {
-                    n.gap(mut take, "an SVG paints with a gradient or pattern, which is drawn as nothing")
-                    v = "none"
-                }
+                if v.starts_with("url(") { return .None }
                 if (name == "fill" || name == "stroke") && v == own { v = "currentColor" }
                 if name == "stroke-width" && v.ends_with("px") { v = v[..v.len() - 2].clone() }
                 out.push(" $name=\"$v\"")
             }
             out.push("/>")
-        } else if tag != "#text" && tag != "title" && tag != "desc" && tag != "#comment" && tag != "defs" {
-            n.gap(mut take, "an SVG uses <$tag>, which is not drawn")
-        }
+            if r.style(item, OPACITY) != "1" || r.style(item, CLIP_PATH) != "none" || r.style(item, FILTER) != "none" { return .None }
+        } else if tag != "#text" && tag != "title" && tag != "desc" && tag != "#comment" { return .None }
         i += 1
     }
     for _ in groups { out.push("</g>") }
     out.push("</svg>")
+    .Some(out)
+}
+
+priv fn Snapshot.text(s: Snapshot, i: i64) -> str { if i < 0 || i.to_u64() >= s.strings.len() { "" } else { s.strings[i.to_u64()].clone() } }
+
+/// The nodes that some transform turns, skews or tips, and whether each is text. A box's place in
+/// the layout report is then only the upright box around it.
+pub fn turned_nodes(snap: Snapshot) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    for which in 0..snap.documents.len() {
+        let page = snap.documents[which]
+        let inside: Set<u64> = Set.new()
+        for item in 0..page.layout.node_index.len() {
+            let node = page.layout.node_index[item]
+            let list: [i64] = page.layout.styles[item]
+            let up = page.nodes.parent_index[node]
+            let own = if list.len() <= TRANSFORM + 2 { false } else {
+                let (move_by, grown, spin) = (snap.text(list[TRANSFORM]), snap.text(list[TRANSFORM + 1]), snap.text(list[TRANSFORM + 2]))
+                (parse_scale(move_by) is .None) || (spin != "none" && !spin.is_empty()) || grown.contains(" ")
+            }
+            // A node without a box of its own, such as one with `display: contents`, passes it on.
+            while up >= 0 && !own {
+                if inside.contains(up.to_u64()) { own = true }
+                up = page.nodes.parent_index[up.to_u64()]
+            }
+            if !own { continue }
+            let _ = inside.insert(node)
+            let tag = snap.text(page.nodes.node_name[node])
+            out.push((page.nodes.backend_node_id[node], tag == "#text"))
+        }
+    }
     out
 }
 
-/// Reads one snapshot. Layers come out in the order the browser painted them. `blink` hides the
-/// text cursor.
-pub fn read_scene(move snap: Snapshot, form: Form, blink: bool, mut n: Naming, mut take: Take) -> Scene {
-    let page = snap.documents.swap_remove(0) catch { _ => return Scene { layers: [] } }
-    let r = Reader { page: move page, strings: std.mem.take(mut snap.strings), ids: [] }
-    let nodes = r.page.nodes.node_name.len()
-    let items = r.page.layout.node_index.len()
-    let of_node: Map<u64, u64> = Map.new()
-    for i in 0..items { of_node.insert(r.page.layout.node_index[i], i) }
+/// Where a page sits on the screen, and what it sits in.
+priv struct Place { dx: f64, dy: f64, w: f32, h: f32, parent: str, clip: str, secret: bool }
 
-    // Names. Nodes seen before keep theirs; the rest take the first free one that fits.
-    let used: Set<str> = Set.new()
-    for i in 0..nodes {
-        if n.names.lookup(r.page.nodes.backend_node_id[i]) is .Some(name) { let _ = used.insert(name) }
-    }
+priv fn Reader.rare(r: Reader, list: Rare, node: u64) -> Option<i64> {
+    for i in 0..list.index.len() { if list.index[i] == node { return .Some(list.value[i]) } }
+    .None
+}
+
+/// Gives every node a name. Nodes seen before keep theirs; the rest take the first free one that
+/// fits. `home` is the name of what an embedded page sits in.
+priv fn Reader.christen(mut r: Reader, of_node: Map<u64, u64>, home: str, mut used: Set<str>, mut n: Naming) {
+    let nodes = r.page.nodes.node_name.len()
     let homes: Vec<str> = Vec.with_capacity(nodes)
     let is_pseudo: Map<u64, str> = Map.new()
     for i in 0..r.page.nodes.pseudo_type.index.len() {
@@ -297,12 +383,12 @@ pub fn read_scene(move snap: Snapshot, form: Form, blink: bool, mut n: Naming, m
     }
     for i in 0..nodes {
         let up = r.page.nodes.parent_index[i]
-        let home = if up < 0 { "" } else { homes[up.to_u64()].clone() }
+        let around = if up < 0 { home.clone() } else { homes[up.to_u64()].clone() }
         let given = r.attribute(i, "data-layer").to_owned()
         if given.is_empty() { given = r.attribute(i, "id").to_owned() }
         let tag = std.text.ascii_lower_str(r.string(r.page.nodes.node_name[i]).to_owned())
-        if tag == "html" { given = "page" }
-        homes.push(if given.is_empty() { home.clone() } else { given.clone() })
+        if tag == "html" { given = if home.is_empty() { "page" } else { "$home/page" } }
+        homes.push(if given.is_empty() || tag == "html" { around.clone() } else { given.clone() })
         let key = r.page.nodes.backend_node_id[i]
         if n.names.lookup(key) is .Some(name) {
             r.ids.push(name)
@@ -314,7 +400,7 @@ pub fn read_scene(move snap: Snapshot, form: Form, blink: bool, mut n: Naming, m
         }
         let base = if !given.is_empty() { given } else {
             let leaf = if tag == "#text" { "text" } else { is_pseudo.lookup(i) ?? tag }
-            if home.is_empty() { leaf } else { "$home/$leaf" }
+            if around.is_empty() { leaf } else { "$around/$leaf" }
         }
         let name = base.clone()
         let count: u64 = 1
@@ -326,6 +412,134 @@ pub fn read_scene(move snap: Snapshot, form: Form, blink: bool, mut n: Naming, m
         n.names.insert(key, name.clone())
         r.ids.push(name)
     }
+}
+
+/// The backgrounds and borders form controls start out with, bright and dark. A page that leaves both
+/// alone gets the browser's own drawing of the control instead.
+priv const PLAIN_FILLS: [str; 8] = [
+    "rgb(239, 239, 239)", "rgba(239, 239, 239, 0.3)", "rgb(255, 255, 255)", "rgb(107, 107, 107)", "rgba(19, 1, 1, 0.3)", "rgb(59, 59, 59)", "rgba(59, 59, 59, 0.3)", "",
+]
+priv const PLAIN_EDGES: [str; 7] = [
+    "rgb(0, 0, 0)", "rgb(255, 255, 255)", "rgb(118, 118, 118)", "rgba(118, 118, 118, 0.3)", "rgb(133, 133, 133)", "rgba(195, 195, 195, 0.3)", "",
+]
+
+priv fn is_among(list: [str], v: str) -> bool { for x in list { if x == v { break true } } else { false } }
+
+priv fn Reader.is_plain(r: Reader, item: u64, tag: str) -> bool {
+    if tag != "BUTTON" && tag != "INPUT" && tag != "TEXTAREA" && tag != "SELECT" { return false }
+    let kind = r.style(item, 16)
+    if kind == "none" || (kind == "solid" && tag != "SELECT" && tag != "TEXTAREA") || r.style(item, FILL_IMAGE) != "none" { return false }
+    is_among(PLAIN_FILLS, r.style(item, 10).to_owned()) && is_among(PLAIN_EDGES, r.style(item, 20).to_owned()) && r.style(item, 24) == "0px"
+}
+
+/// Whether the painter's own shapes fall short of this box's background or borders.
+priv fn Reader.needs_print(r: Reader, item: u64, own: Style, leaf: bool) -> bool {
+    let image = r.style(item, FILL_IMAGE)
+    let clip = r.style(item, BACKGROUND_CLIP)
+    let filled = own.fill.a > 0 || (image != "none" && !image.is_empty())
+    if clip != "text" {
+        let size = r.style(item, BACKGROUND_SIZE)
+        if image != "none" && !image.is_empty() && ((own.gradient is .None) || (size != "auto" && !size.is_empty())) { return true }
+        if filled && !clip.is_empty() && clip != "border-box" { return true }
+    }
+    let edge = r.style(item, BORDER_IMAGE)
+    if edge != "none" && !edge.is_empty() { return true }
+    for i in 0..4u64 {
+        let kind = r.style(item, 16 + i)
+        if own.border[i] > 0.0 && own.border_color[i].a > 0 && kind != "solid" && kind != "none" && !kind.is_empty() { return true }
+    }
+    let mask = r.style(item, MASK_IMAGE)
+    leaf && filled && mask != "none" && !mask.is_empty() && (own.mask is .None)
+}
+
+priv fn declare(mut out: str, name: str, value: str) { if !value.is_empty() { out.push(";$name:${value.replace("\"", "'")}") } }
+
+/// An element with nothing but this box's background, borders and mask.
+priv fn Reader.surface(r: Reader, item: u64, w: u32, h: u32, masked: bool) -> str {
+    let out = "<div style=\"box-sizing:border-box;width:${w}px;height:${h}px"
+    for k in 12..28u64 { declare(mut out, PROPERTIES[k].0, r.style(item, k).to_owned()) }
+    declare(mut out, "background", r.style(item, BACKGROUND).to_owned())
+    declare(mut out, "border-image", r.style(item, BORDER_IMAGE).to_owned())
+    if masked { declare(mut out, "mask", r.style(item, MASK).to_owned()) }
+    out.push("\"></div>")
+    out
+}
+
+priv fn pixels(at: f32, size: f32) -> u32 { std.f64.max(snap((at + size).to_f64()) - snap(at.to_f64()), 1.0).to_u32() }
+
+/// The corners of a rectangle seen through `m`, as a take stores them.
+priv fn corners_of(m: Lens, x: f64, y: f64, w: f64, h: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for c in [(x, y), (x + w, y), (x + w, y + h), (x, y + h)] {
+        let q = m.apply(c.0, c.1)
+        out.push(q.0.to_f32())
+        out.push(q.1.to_f32())
+    }
+    out
+}
+
+/// Something drawn on this layer, at a place measured from its top left corner. `m` is the plane it
+/// is on, if it is turned.
+priv fn Layer.part(l: Layer, m: Option<Lens>, name: str, at: (f32, f32, f32, f32), style: u32) -> Layer {
+    let k = l.scale
+    let out = Layer { id: "${l.id}/$name", parent: l.id.clone(), clip: l.id.clone(), x: l.x + at.0 * k, y: l.y + at.1 * k, w: at.2 * k, h: at.3 * k, scale: k, style }
+    if m is .Some(plane) { out.corners = corners_of(plane, out.x.to_f64(), out.y.to_f64(), out.w.to_f64(), out.h.to_f64()) }
+    out
+}
+
+/// The part of these words that lies on the selection `over`, when selected text has its own color.
+priv fn Layer.chosen_in(l: Layer, over: Layer, ink: str, mut n: Naming, mut take: Take) -> Option<Layer> {
+    let rules = take.sheets[l.style.to_u64()].clone()
+    if ink.is_empty() || (for x in rules { if x.p == "color" && x.v == ink { break true } } else { false }) { return .None }
+    rules = [x.clone() for x in rules if x.p != "color"]
+    rules.push(Rule { p: "color", v: ink.clone() })
+    let out = l.clone()
+    out.id = "${over.id}/text"
+    out.parent = over.id.clone()
+    out.clip = over.id.clone()
+    out.style = n.sheet(mut take, move rules)
+    .Some(out)
+}
+
+/// Reads one snapshot. Layers come out in the order the browser painted them. `turned` says where
+/// the nodes in `turned_nodes` really are. `blink` hides the text cursor.
+pub fn read_scene(move snap: Snapshot, form: Form, turned: Map<u64, Turned>, blink: bool, mut n: Naming, mut take: Take) -> Scene {
+    if snap.documents.is_empty() { return Scene { layers: [] } }
+    let used: Set<str> = Set.new()
+    for page in snap.documents { for key in page.nodes.backend_node_id { if n.names.lookup(key) is .Some(name) { let _ = used.insert(name) } } }
+    let taken: Vec<bool> = Vec.filled(form.fields.len(), false)
+    let place = Place { dx: 0.0, dy: 0.0, w: take.width.to_f32(), h: take.height.to_f32(), parent: "", clip: "", secret: false }
+    let layers = read_page(mut snap, 0, place, form, turned, blink, mut taken, mut used, mut n, mut take)
+    // Selected text sits on its highlight.
+    for i in 0..form.picks.len() {
+        let r = form.picks[i]
+        if r.len() != 4 { continue }
+        for at in 0..layers.len() {
+            if layers[at].corners.len() > 0 || !(for t in layers[at].lines { if t.x < r[0] + r[2] && r[0] < t.x + t.w && t.y < r[1] + r[3] && r[1] < t.y + t.h { break true } } else { false }) { continue }
+            let one = Layer {
+                id: if i == 0 { "selection" } else { "selection.${i + 1}" }, parent: layers[at].parent.clone(), clip: layers[at].clip.clone()
+                x: r[0], y: r[1], w: r[2], h: r[3]
+                style: n.sheet(mut take, [Rule { p: "background-color", v: form.pick.clone() }, Rule { p: "overflow-x", v: "hidden" }])
+            }
+            if layers[at].chosen_in(one, form.pick_ink, mut n, mut take) is .Some(words) { let _ = try layers.insert(at + 1, words) }
+            let _ = try layers.insert(at, move one)
+            break
+        }
+    }
+    Scene { layers: move layers }
+}
+
+priv fn read_page(mut report: Snapshot, which: u64, place: Place, form: Form, turned: Map<u64, Turned>, blink: bool, mut taken: Vec<bool>, mut used: Set<str>, mut n: Naming, mut take: Take) -> Vec<Layer> {
+    let empty = DomPage {
+        nodes: DomNodes { parent_index: [], node_name: [], backend_node_id: [], attributes: [] }
+        layout: DomLayout { node_index: [], styles: [], bounds: [], text: [] }
+        text_boxes: DomText { layout_index: [], bounds: [], start: [], length: [] }
+    }
+    let r = Reader { page: std.mem.replace(mut report.documents[which], move empty), strings: std.mem.take(mut report.strings), ids: [] }
+    let items = r.page.layout.node_index.len()
+    let of_node: Map<u64, u64> = Map.new()
+    for i in 0..items { of_node.insert(r.page.layout.node_index[i], i) }
+    r.christen(of_node, place.parent, mut used, mut n)
 
     let lines: Map<u64, Vec<u64>> = Map.new()
     for i in 0..r.page.text_boxes.layout_index.len() { lines.push_entry(r.page.text_boxes.layout_index[i], i) }
@@ -336,142 +550,212 @@ pub fn read_scene(move snap: Snapshot, form: Form, blink: bool, mut n: Naming, m
     // The layer each node's children sit in, the one that clips them, and their scale. Filled in
     // document order, where parents come first.
     let kept: Vec<Option<Layer>> = Vec.with_capacity(items)
-    // Field text, drawn straight after the field it belongs to.
-    let typed: Map<u64, Vec<Layer>> = Map.new()
-    let fields: Map<u64, u64> = Map.new()
-    for i in 0..nodes {
-        let tag = r.string(r.page.nodes.node_name[i])
-        if tag == "INPUT" || tag == "TEXTAREA" || tag == "SELECT" { fields.insert(i, fields.len()) }
-    }
-    if fields.len() != form.fields.len() { n.gap(mut take, "form fields inside web components are recorded without their text") }
+    // Layers drawn straight after an item: a field's text, or the page it embeds.
+    let after: Map<u64, Vec<Layer>> = Map.new()
+    let embedded: Vec<(u64, u64, Place)> = []
     let inner: Map<u64, (str, str, f32)> = Map.new()
-    let dx = r.page.scroll_offset_x
-    let dy = r.page.scroll_offset_y
-    let vector_until: Option<u64> = .None
+    // How the block around each turned node lies on the screen.
+    let planes: Map<u64, Lens> = Map.new()
+    // Text painted with the background of something around it: whose, and which gradient.
+    let inks: Map<u64, (str, str)> = Map.new()
+    let dx = r.page.scroll_offset_x - place.dx
+    let dy = r.page.scroll_offset_y - place.dy
+    // Everything under this node is part of its picture, or faces away.
+    let skip_until: Option<u64> = .None
     let body_fill: Vec<Rule> = []
+    let body_print = ""
+    let top = which == 0
     for item in 0..items {
         let node = r.page.layout.node_index[item]
         let tag = r.string(r.page.nodes.node_name[node]).to_owned()
         let up = r.page.nodes.parent_index[node]
-        let around: (str, str, f32) = ("", "", 1.0)
+        let around: (str, str, f32) = (place.parent.clone(), place.clip.clone(), 1.0)
+        let ink: Option<(str, str)> = .None
+        let plane: Option<Lens> = .None
         while up >= 0 {
+            if (ink is .None) && inks.lookup(up.to_u64()) is .Some(found) { ink = .Some(found) }
+            if (plane is .None) && planes.lookup(up.to_u64()) is .Some(found) { plane = .Some(found) }
             if inner.lookup(up.to_u64()) is .Some(found) {
                 around = found
                 break
             }
             up = r.page.nodes.parent_index[up.to_u64()]
         }
-        // Everything under an <svg> is part of its picture.
-        if vector_until is .Some(svg) {
-            if r.inside(node, svg) {
+        if skip_until is .Some(root) {
+            if r.inside(node, root) {
                 kept.push(.None)
                 continue
             }
-            vector_until = .None
+            skip_until = .None
         }
         let b: [f64] = r.page.layout.bounds[item]
         let id = r.ids[node].clone()
-        let resized = parse_scale(r.style(item, TRANSFORM).to_owned())
-        let spun = r.style(item, TRANSFORM + 2)
-        if tag != "#text" && (resized is .None || (spun != "none" && !spun.is_empty())) { n.gap(mut take, "`$id` is rotated or skewed, and is drawn upright") }
         let grown = r.style(item, TRANSFORM + 1)
-        let sx = (resized ?? 1.0) * (if grown == "none" || grown.is_empty() { 1.0f32 } else { parse_number(grown.to_owned()) })
+        let sx = (parse_scale(r.style(item, TRANSFORM).to_owned()) ?? 1.0) * (if grown == "none" || grown.is_empty() { 1.0f32 } else { parse_number(grown.to_owned()) })
         let layer = Layer {
             id: id.clone(), parent: around.0.clone(), clip: around.1.clone()
             x: (b[0] - dx).to_f32(), y: (b[1] - dy).to_f32(), w: b[2].to_f32(), h: b[3].to_f32()
             scale: around.2 * sx, style: 0
+        }
+        let key = r.page.nodes.backend_node_id[node]
+        if tag != "#text" && turned.get_view(key) is .Some(real) {
+            if real.corners.len() == 1 && real.corners[0].len() == 8 && real.w > 0.0 && real.h > 0.0 {
+                let q: [f64] = real.corners[0]
+                // It keeps its middle, on whole pixels, where the browser rounds its insides.
+                layer.w = real.w.to_f32()
+                layer.h = real.h.to_f32()
+                layer.x = snap((q[0] + q[2] + q[4] + q[6]) / 4.0 - real.w / 2.0).to_f32()
+                layer.y = snap((q[1] + q[3] + q[5] + q[7]) / 4.0 - real.h / 2.0).to_f32()
+                layer.scale = 1.0
+                layer.corners = [v.to_f32() for v in q]
+                let m = Lens.onto(layer.x.to_f64(), layer.y.to_f64(), (layer.x + layer.w).to_f64(), (layer.y + layer.h).to_f64(), [q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]])
+                if r.style(item, DISPLAY) != "inline" { planes.insert(node, m) }
+                if r.style(item, BACKFACE) == "hidden" && (q[2] - q[0]) * (q[7] - q[1]) - (q[3] - q[1]) * (q[6] - q[0]) < 0.0 {
+                    skip_until = .Some(node)
+                    kept.push(.None)
+                    continue
+                }
+            } else if tag != "BR" && b[2] > 0.0 && b[3] > 0.0 { n.gap(mut take, "`$id` is rotated or skewed, and is drawn upright") }
         }
         // A marker or the like has two entries: its box, and the text inside.
         let made = tag != "#text" && r.page.layout.text[item] >= 0
         if made { layer.id = "$id/text" }
         let is_text = made || tag == "#text"
         let hidden = r.style(item, VISIBILITY) != "visible"
+        let secret = place.secret || r.is_private(node)
         let rules: Vec<Rule> = []
         let own = Style {}
-        let from = if is_text { 0u64 } else { TEXT_PROPERTIES }
-        let to = if is_text { TEXT_PROPERTIES } else { PROPERTIES.len() }
+        let from = if is_text { 0u64 } else { WORDS }
+        let to = if is_text { WORDS } else { PROPERTIES.len() }
         for k in from..to {
             let v = r.style(item, k).to_owned()
-            if v.is_empty() || v == INITIAL[k] { continue }
-            own.set(PROPERTIES[k], v)
-            rules.push(Rule { p: PROPERTIES[k].clone(), v })
+            if v.is_empty() || v == PROPERTIES[k].1 { continue }
+            own.set(PROPERTIES[k].0, v)
+            rules.push(Rule { p: PROPERTIES[k].0.clone(), v })
         }
+        // Colors and widths of things that are not there.
+        let bare = [SIDES[i].clone() for i in 0..4u64 if own.border[i] == 0.0]
+        let ringed = r.style(item, 31) != "none"
+        rules = [x.clone() for x in rules if !(for side in bare { if x.p.starts_with(side) && !x.p.ends_with("-radius") { break true } } else { false }) && (ringed || !x.p.starts_with("outline-")) && (own.underline || own.strike || !x.p.starts_with("text-"))]
+        if !ringed { own.ring = 0.0 }
         if tag == "#document" {
             kept.push(.None)
             continue
         }
         if !is_text && r.style(item, BACKGROUND_CLIP) == "text" {
             // Such a background shows only through the letters, never as a box.
-            n.gap(mut take, "`$id` paints its background through its text, which is drawn in the text's own color")
+            if own.gradient is .Some(_) { inks.insert(node, (id.clone(), r.style(item, FILL_IMAGE).to_owned())) } else if r.style(item, FILL_IMAGE) != "none" {
+                n.gap(mut take, "`$id` fills its text with a background that is not a linear gradient, so the text keeps its own color")
+            }
             rules = [x.clone() for x in rules if !x.p.starts_with("background-")]
             own.fill = Color {}
             own.gradient = .None
         }
-        if (tag == "INPUT" || tag == "BUTTON" || tag == "TEXTAREA" || tag == "SELECT") && (for x in rules { if x.p == "border-top-style" && (x.v == "inset" || x.v == "outset") { break true } } else { false }) {
-            // The browser's own look for a control nobody styled: a thin gray line, slightly rounded.
-            rules = [x.clone() for x in rules if !x.p.starts_with("border-")]
-            for side in SIDES {
-                rules.push(Rule { p: "${side}width", v: "1px" })
-                rules.push(Rule { p: "${side}color", v: "rgb(118, 118, 118)" })
-            }
-            for corner in CORNERS { rules.push(Rule { p: corner.clone(), v: "2.5px" }) }
-        }
-        if tag == "HTML" || (tag == "BODY" && body_fill.is_empty()) {
+        let field: Option<u64> = if (tag == "INPUT" || tag == "TEXTAREA" || tag == "SELECT" || tag == "CANVAS" || tag == "VIDEO" || tag == "PROGRESS" || tag == "METER") && !hidden {
+            for i in 0..form.fields.len() {
+                let f = form.fields[i]
+                if !taken[i] && f.tag == tag && (f.x - b[0] + dx).abs() < 0.6 && (f.y - b[1] + dy).abs() < 0.6 && (f.w - b[2]).abs() < 0.6 && (f.h - b[3]).abs() < 0.6 { break .Some(i) }
+            } else { .None }
+        } else { .None }
+        if field is .Some(at) { taken[at] = true }
+        let size = (pixels(layer.x, layer.w), pixels(layer.y, layer.h))
+        if tag == "HTML" || (tag == "BODY" && body_fill.is_empty() && body_print.is_empty()) {
             // The first of these with a background paints the whole window, not just its own box.
             for rule in rules { if rule.p == "background-color" || rule.p == "background-image" { body_fill.push(rule.clone()) } }
-            if tag == "BODY" { rules = [x.clone() for x in rules if x.p != "background-color" && x.p != "background-image"] }
+            if r.style(item, FILL_IMAGE) != "none" && r.needs_print(item, own, false) {
+                body_print = n.print("<div style=\"margin-top:${0.0 - r.page.scroll_offset_y}px\">${r.surface(item, place.w.to_u32(), std.num.max(size.1, place.h.to_u32()), false)}</div>", place.w.to_u32(), place.h.to_u32())
+            }
+            rules = [x.clone() for x in rules if x.p != "background-color" && x.p != "background-image"]
+            own.fill = Color {}
+            own.gradient = .None
         }
         if tag == "HTML" {
-            layer.w = take.width.to_f32()
-            layer.h = take.height.to_f32()
-            layer.x = 0.0
-            layer.y = 0.0
-            inner.insert(node, (id.clone(), "", 1.0))
+            layer.w = place.w
+            layer.h = place.h
+            layer.x = place.dx.to_f32()
+            layer.y = place.dy.to_f32()
+            inner.insert(node, (id.clone(), place.clip.clone(), 1.0))
             kept.push(.Some(move layer))
             continue
         }
-        if tag == "svg" {
-            vector_until = .Some(node)
-            layer.svg = r.vector(node, of_node, mut n, mut take)
-            rules.push(Rule { p: "color", v: r.style(item, COLOR).to_owned() })
-        }
-        if tag == "IMG" || tag == "svg" {
-            for k in 0..5u64 {
-                let v = r.style(item, CONTENT + k).to_owned()
-                if v != "0px" && v != "fill" && !v.is_empty() { rules.push(Rule { p: EXTRA[CONTENT - TRANSFORM + k].clone(), v }) }
-            }
-        }
-        if tag == "IMG" {
-            for i in 0..r.page.nodes.source.index.len() {
-                if r.page.nodes.source.index[i] != node { continue }
-                let url = r.string(r.page.nodes.source.value[i]).to_owned()
-                let at = n.image_ids.lookup(url) ?? n.images.len()
-                if at == n.images.len() {
-                    n.images.push(ImageUse { url: url.clone(), file: "images/$at" })
-                    n.image_ids.insert(url, at)
-                }
-                layer.image = n.images[at].file.clone()
-            }
-        }
-        if tag == "CANVAS" || tag == "VIDEO" || tag == "IFRAME" { n.gap(mut take, "<${std.text.ascii_lower_str(tag)}> content is not recorded (`$id`)") }
-        if !is_text && r.style(item, FILL_IMAGE) != "none" && own.gradient is .None && !r.style(item, FILL_IMAGE).is_empty() && r.style(item, BACKGROUND_CLIP) != "text" {
-            n.gap(mut take, "`$id` has a background image that is not a linear gradient")
-        }
         if !is_text && !hidden {
+            let sits = false
+            let plain = r.is_plain(item, tag)
+            let native = if field is .Some(at) { form.fields[at].native.clone() } else { "" }
+            if !secret && (plain || native == "all") {
+                n.sitters.push(Sitter { node: key, w: size.0, h: size.1, face: if plain { "" } else { "kept" } })
+                layer.print = "?${n.sitters.len() - 1}"
+                rules = [x.clone() for x in rules if !x.p.starts_with("background-") && !x.p.starts_with("border-")]
+                own.fill = Color {}
+                if !native.is_empty() { skip_until = .Some(node) }
+            } else if !secret && native == "mark" {
+                // Its page styled the box, so only what the browser puts in it is a picture.
+                n.sitters.push(Sitter { node: key, w: size.0, h: size.1, face: "clear" })
+                let face = layer.part(.None, "control", (0.0, 0.0, layer.w / layer.scale, layer.h / layer.scale), n.sheet(mut take, []))
+                face.corners = layer.corners.clone()
+                face.print = "?${n.sitters.len() - 1}"
+                after.push_entry(item, move face)
+                skip_until = .Some(node)
+            }
+            if tag == "svg" {
+                skip_until = .Some(node)
+                if r.vector(node, of_node) is .Some(markup) { layer.svg = markup } else { sits = true }
+                rules.push(Rule { p: "color", v: r.style(item, COLOR).to_owned() })
+            }
+            if sits {
+                n.sitters.push(Sitter { node: key, w: size.0, h: size.1, face: "" })
+                layer.print = "?${n.sitters.len() - 1}"
+            } else if layer.print.is_empty() && r.needs_print(item, own, !(item + 1 < items && r.inside(r.page.layout.node_index[item + 1], node))) {
+                let mask = r.style(item, MASK_IMAGE)
+                layer.print = n.print(r.surface(item, size.0, size.1, own.mask is .None && !mask.is_empty() && mask != "none"), size.0, size.1)
+                if own.mask is .None { rules = [x.clone() for x in rules if x.p != "mask-image"] }
+            }
             for x in rules {
-                if x.p.starts_with("border-") && (x.v == "dashed" || x.v == "dotted" || x.v == "double") { n.gap(mut take, "${x.v} borders are drawn solid") }
+                if x.p == "clip-path" && (clip_shape(x.v, Box { x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0 }, 1.0) is .None) {
+                    n.gap(mut take, "`$id` is cut to a shape Cinema can't read, `${x.v}`, and is drawn whole")
+                }
+                if (x.p == "filter" || x.p == "backdrop-filter") && (parse_filters(x.v) is .None) { n.gap(mut take, "`$id` uses the filter `${x.v}`, which is ignored") }
+                if x.p == "mask-image" && (own.mask is .None) { n.gap(mut take, "`$id` has a mask that is not a linear gradient, and is drawn whole") }
             }
-            for k in 0..5u64 {
-                let v = r.style(item, EFFECTS + k)
-                if v != "none" && v != "normal" && !v.is_empty() { n.gap(mut take, "`$id` uses `${EXTRA[EFFECTS - TRANSFORM + k]}`, which is ignored") }
+            rules = [x.clone() for x in rules if !((x.p == "clip-path" && (clip_shape(x.v, Box { x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0 }, 1.0) is .None)) || (x.p == "mask-image" && (own.mask is .None)))]
+        }
+        if tag == "IMG" || tag == "svg" || tag == "CANVAS" || tag == "VIDEO" {
+            for k in 0..6u64 {
+                let v = r.style(item, CONTENT + k).to_owned()
+                if v != "0px" && v != "fill" && v != "50% 50%" && !v.is_empty() { rules.push(Rule { p: EXTRA[CONTENT - TRANSFORM + k].clone(), v }) }
             }
+        }
+        if tag == "IMG" && r.rare(r.page.nodes.source, node) is .Some(found) {
+            let url = r.string(found).to_owned()
+            let at = n.image_ids.lookup(url) ?? n.images.len()
+            if at == n.images.len() {
+                n.images.push(ImageUse { url: url.clone(), file: "images/$at", w: size.0, h: size.1 })
+                n.image_ids.insert(url, at)
+            }
+            layer.image = n.images[at].file.clone()
+        }
+        if (tag == "CANVAS" || tag == "VIDEO") && !hidden {
+            let shot = if field is .Some(at) { form.fields[at].shot.clone() } else { "" }
+            if shot.is_empty() { n.gap(mut take, "the page does not let `$id`'s ${std.text.ascii_lower_str(tag)} be read, so it is left blank") } else if secret { n.hid = true } else { layer.image = shot }
+        }
+        if tag == "IFRAME" && !hidden {
+            if r.rare(r.page.nodes.content_document_index, node) is .Some(at) && layer.corners.is_empty() {
+                let side = [own.border[i] + parse_number(r.style(item, CONTENT + i).to_owned()) for i in 0..4u64]
+                embedded.push((item, at.to_u64(), Place {
+                    dx: b[0] - dx + side[3].to_f64(), dy: b[1] - dy + side[0].to_f64(), w: layer.w - side[1] - side[3], h: layer.h - side[0] - side[2]
+                    parent: id.clone(), clip: id.clone(), secret
+                }))
+                rules.push(Rule { p: "overflow-x", v: "hidden" })
+            } else { n.gap(mut take, "the page embedded in `$id` could not be read, so it is left blank") }
         }
         let drawn = false
         if is_text && r.style(item, TEXT_ALIGN) == "justify" { rules.push(Rule { p: "text-align", v: "justify" }) }
         if is_text && lines.contains(item) && !hidden {
-            let secret = r.is_private(node)
             let whole = r.string(r.page.layout.text[item]).to_owned()
-            for row in lines.get(item) ?? [] {
+            let rows = lines.get(item) ?? []
+            let real = turned.get_view(key)
+            for i in 0..rows.len() {
+                let row = rows[i]
                 let t: [f64] = r.page.text_boxes.bounds[row]
                 let text = utf16_slice(whole, r.page.text_boxes.start[row], r.page.text_boxes.length[row])
                 if text.trim().is_empty() { continue }
@@ -493,47 +777,94 @@ pub fn read_scene(move snap: Snapshot, form: Form, blink: bool, mut n: Naming, m
                     drawn = true
                     continue
                 }
-                layer.lines.push(TextLine {
+                let line = TextLine {
                     x: (t[0] - dx).to_f32(), y: (t[1] - dy).to_f32(), w: t[2].to_f32(), h: t[3].to_f32()
                     text: if secret { "" } else { text }
-                })
+                }
+                if plane is .Some(m) && real is .Some(found) {
+                    // Lay it back down on the plane its block is on.
+                    if i < found.corners.len() && found.corners[i].len() == 8 {
+                        let q: [f64] = found.corners[i]
+                        let back = m.inverse()
+                        let a = back.apply(q[0], q[1])
+                        let c = back.apply(q[4], q[5])
+                        line.x = a.0.to_f32()
+                        line.y = a.1.to_f32()
+                        line.w = (c.0 - a.0).to_f32()
+                        line.h = (c.1 - a.1).to_f32()
+                    }
+                }
+                layer.lines.push(move line)
             }
             if secret {
                 layer.lines.clear()
                 n.hid = true
             }
             if layer.lines.len() > 0 {
-                n.want_font(rules, r.page.nodes.backend_node_id[node])
+                n.want_font(rules, layer.lines, key)
+                if plane is .Some(m) && real is .Some(_) {
+                    let first = layer.lines[0]
+                    let (x0, y0, x1, y1) = (first.x, first.y, first.x + first.w, first.y + first.h)
+                    for t in layer.lines {
+                        x0 = std.f32.min(x0, t.x)
+                        y0 = std.f32.min(y0, t.y)
+                        x1 = std.f32.max(x1, t.x + t.w)
+                        y1 = std.f32.max(y1, t.y + t.h)
+                    }
+                    layer.x = x0
+                    layer.y = y0
+                    layer.w = x1 - x0
+                    layer.h = y1 - y0
+                    layer.scale = 1.0
+                    layer.corners = corners_of(m, x0.to_f64(), y0.to_f64(), layer.w.to_f64(), layer.h.to_f64())
+                }
+                if ink is .Some((whose, gradient)) && own.color.a < 255 {
+                    layer.ink = whose.clone()
+                    rules.push(Rule { p: "background-image", v: gradient.clone() })
+                }
             }
         }
-        if fields.lookup(node) is .Some(at) && fields.len() == form.fields.len() && !hidden {
+        if field is .Some(at) {
             let f = form.fields[at]
-            if !f.native.is_empty() { n.gap(mut take, "the browser draws its own ${f.native} control, which is left out") }
             let words: Vec<Rule> = [Rule { p: "color", v: f.color.clone() }]
-            for k in 1..TEXT_PROPERTIES {
+            for k in 1..WORDS {
                 let v = r.style(item, k).to_owned()
-                if !v.is_empty() && v != INITIAL[k] { words.push(Rule { p: PROPERTIES[k].clone(), v }) }
+                if !v.is_empty() && v != PROPERTIES[k].1 && !PROPERTIES[k].0.starts_with("text-") { words.push(Rule { p: PROPERTIES[k].0.clone(), v }) }
             }
             if f.fade < 1.0 { words.push(Rule { p: "opacity", v: "${f.fade}" }) }
-            let lines = [x.clone() for x in f.lines if !x.text.trim().is_empty()]
-            if lines.len() > 0 && !r.is_private(node) {
-                n.want_font(words, r.page.nodes.backend_node_id[node])
-                let first = lines[0].clone()
-                typed.push_entry(item, Layer {
-                    id: "$id/text", parent: id.clone(), clip: id.clone(), x: first.x, y: first.y, w: first.w, h: first.h
-                    scale: layer.scale, style: n.sheet(mut take, move words), lines: move lines
-                })
+            let m = planes.lookup(node)
+            let chosen: Vec<Layer> = []
+            if !secret { for i in 0..f.pick.len() {
+                let q: [f32] = f.pick[i]
+                chosen.push(layer.part(m, if i == 0 { "selection" } else { "selection.${i + 1}" }, (q[0], q[1], q[2], q[3]), n.sheet(mut take, [Rule { p: "background-color", v: form.pick.clone() }, Rule { p: "overflow-x", v: "hidden" }])))
+            } }
+            for one in chosen { after.push_entry(item, one.clone()) }
+            // The rows of a list are drawn over it, and their words over them.
+            let front = item
+            if tag == "SELECT" { while front + 1 < items && r.inside(r.page.layout.node_index[front + 1], node) { front += 1 } }
+            let said = [x.clone() for x in f.lines if !x.text.trim().is_empty()]
+            if said.len() > 0 && !secret {
+                n.want_font(words, said, key)
+                let wide: f32 = 0.0
+                for t in said { wide = std.f32.max(wide, t.x + t.w - said[0].x) }
+                let last = said[said.len() - 1].clone()
+                let one = layer.part(m, "text", (said[0].x, said[0].y, wide, last.y + last.h - said[0].y), n.sheet(mut take, move words))
+                for t in said { one.lines.push(TextLine { x: layer.x + t.x * layer.scale, y: layer.y + t.y * layer.scale, w: t.w * layer.scale, h: t.h * layer.scale, text: t.text.clone() }) }
+                let lit = [one.chosen_in(over, form.pick_ink, mut n, mut take) for over in chosen]
+                after.push_entry(front, move one)
+                for x in lit { if x is .Some(words) { after.push_entry(item, words.clone()) } }
             }
             if f.caret >= 0.0 && !blink && f.lines.len() > 0 {
-                typed.push_entry(item, Layer {
-                    id: "$id/caret", parent: id.clone(), clip: id.clone(), x: f.caret.floor(), y: f.lines[0].y, w: 1.0, h: f.lines[0].h
-                    style: n.sheet(mut take, [Rule { p: "background-color", v: form.caret.clone() }])
-                })
+                let one = layer.part(m, "caret", (f.caret, f.lines[f.row].y, 1.0, f.lines[f.row].h), n.sheet(mut take, [Rule { p: "background-color", v: form.caret.clone() }]))
+                one.x = one.x.floor()
+                one.w = 1.0
+                after.push_entry(item, move one)
             }
-        }
-        let shows = !hidden && (own.paints() || drawn || layer.lines.len() > 0 || !layer.svg.is_empty() || !layer.image.is_empty())
+            if tag == "INPUT" || tag == "TEXTAREA" || tag == "SELECT" { rules.push(Rule { p: "overflow-x", v: "hidden" }) }
+        } else if (tag == "INPUT" || tag == "TEXTAREA" || tag == "SELECT") && !hidden && !secret { n.gap(mut take, "`$id` is in a part of the page that can't be read, so its text is missing") }
+        let shows = !hidden && (own.paints() || drawn || layer.lines.len() > 0 || !layer.svg.is_empty() || !layer.image.is_empty() || !layer.print.is_empty())
         let named = !is_text && (r.has(node, "data-layer") || r.has(node, "id"))
-        let keep = (shows || named || own.opacity < 1.0 || own.clips || typed.contains(item)) && layer.w > 0.0 && layer.h > 0.0
+        let keep = (shows || named || own.is_group() || own.clips || inks.contains(node) || after.contains(item) || tag == "IFRAME") && layer.w > 0.0 && layer.h > 0.0
         if is_text && layer.lines.is_empty() && !drawn { keep = false }
         if hidden { rules = [x.clone() for x in rules if x.p == "opacity" || x.p == "overflow-x"] }
         let next = (
@@ -549,16 +880,25 @@ pub fn read_scene(move snap: Snapshot, form: Form, blink: bool, mut n: Naming, m
         layer.style = n.sheet(mut take, move rules)
         kept.push(.Some(move layer))
     }
-    if body_fill.is_empty() { body_fill.push(Rule { p: "background-color", v: "rgb(255, 255, 255)" }) }
+    if top && body_fill.is_empty() && body_print.is_empty() { body_fill.push(Rule { p: "background-color", v: "rgb(255, 255, 255)" }) }
     let ground = n.sheet(mut take, move body_fill)
+    let home = if top { "page" } else { "${place.parent}/page" }
+    report.strings = std.mem.take(mut r.strings)
+    for (item, at, inside) in move embedded {
+        if at == 0 || at >= report.documents.len() { continue }
+        for one in read_page(mut report, at, inside, form, turned, blink, mut taken, mut used, mut n, mut take) { after.push_entry(item, one.clone()) }
+    }
     let layers: Vec<Layer> = []
     for item in order {
         if kept[item] is .Some(layer) {
             let one = layer.clone()
-            if one.id == "page" { one.style = ground }
+            if one.id == home {
+                one.style = ground
+                one.print = body_print.clone()
+            }
             layers.push(move one)
         }
-        for one in typed.get(item) ?? [] { layers.push(one.clone()) }
+        for one in after.get(item) ?? [] { layers.push(one.clone()) }
     }
-    Scene { layers: move layers }
+    layers
 }

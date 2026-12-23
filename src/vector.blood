@@ -13,6 +13,23 @@ pub struct Icon { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub shapes: Ve
 
 priv fn whole(text: str) -> svg.Span { svg.Span { start: 0, end: text.len() } }
 
+/// Whether a file holds only shapes that `read_icon` draws as a browser would, with their looks
+/// written on them one by one.
+pub fn is_plain_svg(markup: str) -> bool {
+    for piece in markup.split("<") {
+        let tag = piece[..piece.find(">") ?? piece.len()].clone()
+        let name = tag[..tag.find(" ") ?? tag.len()].clone().replace("/", "")
+        if name.is_empty() || name.starts_with("?") || name.starts_with("!") { continue }
+        if !(for one in ["svg", "g", "title", "desc", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon"] { if one == name { break true } } else { false }) { return false }
+        for no in [" style=", " class=", " opacity=", "url(", " clip-path=", " mask=", " filter=", " stroke-dasharray=", "'"] { if tag.contains(no) { return false } }
+        // A group's paint would have to be handed down to what is in it.
+        if (name == "g" || name == "svg") && (tag.contains(" fill=") || tag.contains(" stroke")) { return false }
+        // Units other than pixels, and a size without a view box, take a browser to work out.
+        if name == "svg" && !tag.contains(" viewBox=") { return false }
+    }
+    true
+}
+
 /// The value of `name="..."` inside one tag.
 priv fn value(tag: str, name: str) -> str {
     let from = tag.find(" $name=\"") ?? return ""

@@ -57,7 +57,7 @@ pub fn Painter.shot(mut p: Painter, a: Assets, take: Take, styles: [Style], film
     if shot.original > 0.0 && scene.layers.len() > 0 {
         let page = box_of(scene.layers[0], styles[scene.layers[0].style.to_u64()], seat)
         let flat = shot.pose.lens(base, w, h)
-        if photos.get_view(frame.shot ?? std.u32.MAX) is .Some(photo) { p.picture(photo, page, "fill", shot.original, flat, all) }
+        if photos.get_view(frame.shot ?? std.u32.MAX) is .Some(photo) { p.picture(photo, page, shot.original, .None, flat, all) }
         if shot.original < 1.0 {
             let x = page.x0 + (page.x1 - page.x0) * shot.original
             let path = svg.path_buf_new(6)
@@ -100,7 +100,7 @@ priv fn Painter.names(mut p: Painter, a: Assets, scene: Scene, seat: Seat, looks
         round_rect(mut tag, b.x0, b.y0 - 17.0 * k, b.x0 + wide, b.y0, [3.0 * k, 3.0 * k, 3.0 * k, 0.0], false)
         p.shape(tag, looks[i].lens, .Solid(premultiply(Color { r: 24, g: 26, b: 31, a: 235 }, fade)), all)
         let at = TextLine { x: (b.x0 + 5.0 * k).to_f32(), y: (b.y0 - 15.0 * k).to_f32(), w: 0.0, h: 0.0, text: l.id.clone() }
-        p.text(a, face, at, label, Seat {}, k, looks[i].lens, all)
+        p.text(a, face, at, label, Seat {}, k, .None, looks[i].lens, all)
     }
 }
 
@@ -139,7 +139,7 @@ priv fn Painter.caption(mut p: Painter, a: Assets, film: Film, shot: Shot) {
     let wide = a.run(face, shot.caption, true).width.to_f64() * size
     let y = if film.pad >= size * 2.4 { p.canvas.h.to_f64() - film.pad / 2.0 - size * 0.62 } else { p.canvas.h.to_f64() - size * 2.4 }
     let line = TextLine { x: ((p.canvas.w.to_f64() - wide) / 2.0).floor().to_f32(), y: y.floor().to_f32(), w: wide.to_f32(), h: 0.0, text: shot.caption.clone() }
-    p.text(a, face, line, style, Seat {}, 1.0, Lens {}, Clip.all(p.canvas))
+    p.text(a, face, line, style, Seat {}, 1.0, .None, Lens {}, Clip.all(p.canvas))
 }
 
 priv struct Worker { painter: Painter, out: Vec<u8>, shot: u64 }

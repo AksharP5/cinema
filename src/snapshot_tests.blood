@@ -26,7 +26,7 @@ priv fn laid_out(nodes: [(i64, str, str, str, u64)]) -> Snapshot {
         }
         page.nodes.attributes.push(move list)
         page.layout.node_index.push(i)
-        let styles: Vec<i64> = Vec.filled(PROPERTIES.len() + 21, 0)
+        let styles: Vec<i64> = Vec.filled(PROPERTIES.len() + EXTRA.len(), 0)
         styles[PROPERTIES.len() + 3] = add
         page.layout.styles.push(move styles)
         page.layout.paint_orders.push(i)
@@ -52,18 +52,32 @@ test "private text never reaches the take, wherever the mark is" {
         (-1, "HTML", "", "", 1), (0, "P", "id=open", "", 2), (1, "#text", "", "Harbor", 3)
         (0, "DIV", "data-private=", "", 4), (3, "SPAN", "id=mail", "", 5), (4, "#text", "", "mara@harbor.example", 6)
         (0, "INPUT", "autocomplete=cc-number", "", 7), (6, "#text", "", "4000 0000", 8)
-    ]), Form { fields: [Field {}] }, false, mut naming, mut take)
+    ]), Form { fields: [Field {}] }, Map.new(), false, mut naming, mut take)
     let told = export_json(Take { width: 1, height: 1, scenes: [move scene], frames: [Frame { t: 0, scene: 0 }] }, true)
     assert told.contains("Harbor") && told.contains("\"mail\"")
     assert !told.contains("harbor.example") && !told.contains("4000")
     assert naming.hid
 }
 
+test "a control or canvas inside something private is not pictured" {
+    let take = Take { width: 100, height: 100 }
+    let naming = Naming {}
+    let box = Field { w: 50.0, h: 20.0 }
+    let shown = Field { tag: "CANVAS", shot: "images/film-0.png", ..box.clone() }
+    let slider = Field { tag: "INPUT", native: "all", ..box.clone() }
+    let hidden = read_scene(laid_out([(-1, "HTML", "", "", 1), (0, "DIV", "data-private=", "", 2), (1, "CANVAS", "id=chart", "", 3), (1, "INPUT", "id=slider", "", 4)]), Form { fields: [shown.clone(), slider.clone()] }, Map.new(), false, mut naming, mut take)
+    assert naming.sitters.is_empty() && naming.hid
+    for l in hidden.layers { assert l.image.is_empty() && l.print.is_empty() }
+    let open = read_scene(laid_out([(-1, "HTML", "", "", 1), (0, "DIV", "", "", 5), (1, "CANVAS", "id=map", "", 6), (1, "INPUT", "id=volume", "", 7)]), Form { fields: [shown, slider] }, Map.new(), false, mut naming, mut take)
+    assert open.find("map") is .Some(i) && open.layers[i].image == "images/film-0.png"
+    assert open.find("volume") is .Some(i) && !open.layers[i].print.is_empty() && naming.sitters.len() == 1
+}
+
 test "a layer keeps its name while the page around it changes" {
     let take = Take { width: 100, height: 100 }
     let naming = Naming {}
-    let first = read_scene(laid_out([(-1, "HTML", "", "", 1), (0, "P", "", "", 2), (1, "#text", "", "one", 3), (0, "P", "", "", 4), (3, "#text", "", "two", 5)]), Form {}, false, mut naming, mut take)
-    let then = read_scene(laid_out([(-1, "HTML", "", "", 1), (0, "P", "", "", 9), (1, "#text", "", "new", 8), (0, "P", "", "", 4), (3, "#text", "", "two", 5)]), Form {}, false, mut naming, mut take)
+    let first = read_scene(laid_out([(-1, "HTML", "", "", 1), (0, "P", "", "", 2), (1, "#text", "", "one", 3), (0, "P", "", "", 4), (3, "#text", "", "two", 5)]), Form {}, Map.new(), false, mut naming, mut take)
+    let then = read_scene(laid_out([(-1, "HTML", "", "", 1), (0, "P", "", "", 9), (1, "#text", "", "new", 8), (0, "P", "", "", 4), (3, "#text", "", "two", 5)]), Form {}, Map.new(), false, mut naming, mut take)
     let two: Vec<str> = [l.id.clone() for l in first.layers if l.lines.len() > 0 && l.lines[0].text == "two"]
     assert then.find(two[0]) is .Some(i) && then.layers[i].lines[0].text == "two"
     // The newcomer must not pass for the paragraph it replaced.

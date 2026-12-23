@@ -7,7 +7,7 @@ pub fn load_fonts(take: Take) -> Assets needs { std.sys.Fs } fails { Fault } {
     for face in take.faces {
         let path = if face.file.starts_with("/") { face.file.clone() } else { "${take.dir}/${face.file}" }
         let data = std.sys.Fs.read(path) catch { _ => fail Fault { msg: "cannot read the font $path" } }
-        let font = Font.parse(move data, face.weight, face.size) ?? fail Fault { msg: "$path is not a TrueType font" }
+        let font = Font.parse(move data, face.weight, face.size) ?? fail Fault { msg: "$path is not a font Cinema can read" }
         out.fonts.push(move font)
         out.faces.push(face.clone())
     }
@@ -17,12 +17,27 @@ pub fn load_fonts(take: Take) -> Assets needs { std.sys.Fs } fails { Fault } {
 /// Loads everything `take` paints with.
 pub fn load_assets(take: Take) -> Assets needs { std.sys.Fs } fails { Fault } {
     let out = load_fonts(take)?
+    for c in take.casts {
+        let path = "${take.dir}/${c.image}"
+        let data = std.sys.Fs.read(path) catch { _ => fail Fault { msg: "cannot read the picture $path" } }
+        let picture = decode_picture(data, path)?
+        let plain = for px in picture.px { if px & 0xffffff != 0 { break false } } else { true }
+        let face = out.face(Style { family: c.family.clone(), weight: c.weight, italic: c.italic }) ?? continue
+        out.cases.insert("$face ${c.text}", out.sorts.len())
+        out.sorts.push(Sort { picture: Picture { levels: [move picture] }, x: c.x, y: c.y, w: c.w, h: c.h, advance: c.advance, plain })
+    }
     for scene in take.scenes {
         for layer in scene.layers {
-            if layer.image.is_empty() || out.pictures.contains(layer.image) { continue }
-            let path = "${take.dir}/${layer.image}"
-            let data = std.sys.Fs.read(path) catch { _ => continue }
-            out.pictures.insert(layer.image.clone(), Picture { levels: shrink(decode_picture(data, path)?) })
+            for file in [layer.image.clone(), layer.print.clone()] {
+                if file.is_empty() || out.pictures.contains(file) { continue }
+                let path = "${take.dir}/$file"
+                let data = std.sys.Fs.read(path) catch { _ => continue }
+                let levels = shrink(decode_picture(data, path)?)
+                // A print comes with a larger copy, for when the camera is close.
+                let large = "${take.dir}/${enlarged(file)}"
+                if file.starts_with("prints/") && (try std.sys.Fs.read(large)).ok() is .Some(more) { let _ = try levels.insert(0, decode_picture(more, large)?) }
+                out.pictures.insert(file.clone(), Picture { levels: move levels })
+            }
         }
     }
     out

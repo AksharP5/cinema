@@ -126,7 +126,7 @@ pub fn paint_order(scene: Scene, styles: [Style], heights: [f64]) -> Vec<u64> {
     let roots: Vec<u64> = []
     for i in 0..scene.layers.len() {
         let l = scene.layers[i]
-        let own = if styles[l.style.to_u64()].opacity < 1.0 { i } else { std.u64.MAX }
+        let own = if styles[l.style.to_u64()].is_group() { i } else { std.u64.MAX }
         let above = if index.lookup(l.parent) is .Some(p) { roots[p] } else { std.u64.MAX }
         roots.push(if above == std.u64.MAX { own } else { above })
         index.insert(l.id.clone(), i)

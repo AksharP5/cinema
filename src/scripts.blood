@@ -1,0 +1,283 @@
+/// The scripts Cinema runs in the pages it opens. They live in a world the page's own scripts cannot
+/// see, only read, and answer with text. A `%` stands for a value filled in before use.
+namespace cinema
+
+/// Finds a target: by `data-layer`, then `id`, then CSS selector, then by exact visible text.
+pub const FIND: str = "() => {
+  const want = %
+  if (want === 'page') return JSON.stringify([innerWidth / 2, innerHeight / 2])
+  const shown = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }
+  const roots = [document]
+  for (const root of roots) for (const e of root.querySelectorAll('*')) if (e.shadowRoot) roots.push(e.shadowRoot)
+  const all = q => { try { return roots.flatMap(r => [...r.querySelectorAll(q)]).filter(shown) } catch { return [] } }
+  const named = CSS.escape(want)
+  const hit = all('[data-layer=' + named + ']')[0] || all('#' + named)[0] || all(want)[0]
+    || all('body *').find(e => e.children.length === 0 && e.textContent.trim() === want)
+  if (!hit) return ''
+  const r = hit.getBoundingClientRect()
+  return JSON.stringify([r.x + r.width / 2, r.y + r.height / 2])
+}"
+
+/// What the browser leaves out of its layout report: what fields, canvases and videos show, and
+/// what is selected. Private fields answer with nothing. It answers from inside an animation frame,
+/// so by then every animation has caught up with the clock.
+pub const PARTS: str = "() => new Promise(done => requestAnimationFrame(() => {
+  const n = v => parseFloat(v) || 0
+  const pen = new OffscreenCanvas(1, 1).getContext('2d')
+  const seen = globalThis.cinemaSeen ||= { of: new WeakMap(), next: 1 }
+
+  const found = [], rolled = [scrollX, scrollY]
+  const walk = (root, x, y) => {
+    for (const e of root.querySelectorAll('*')) {
+      if (e.shadowRoot) walk(e.shadowRoot, x, y)
+      if (e.scrollTop || e.scrollLeft) rolled.push(e.scrollLeft, e.scrollTop)
+      if (/^(input|textarea|select|button|canvas|video|progress|meter)$$/.test(e.localName)) found.push([e, x, y])
+      if (e.localName !== 'iframe') continue
+      let inside = null
+      try { inside = e.contentDocument } catch {}
+      if (!inside) continue
+      const r = e.getBoundingClientRect(), c = getComputedStyle(e)
+      walk(inside, x + r.x + e.clientLeft + n(c.paddingLeft), y + r.y + e.clientTop + n(c.paddingTop))
+    }
+  }
+  walk(document, 0, 0)
+
+  // The element with the keyboard, however many frames and shadow roots down.
+  let on = document.activeElement
+  for (;;) {
+    let next = on && on.shadowRoot && on.shadowRoot.activeElement
+    try { if (!next && on && on.contentDocument) next = on.contentDocument.activeElement } catch {}
+    if (!next || next.localName === 'body') break
+    on = next
+  }
+
+  const snapshot = (e, out) => {
+    try {
+      let from = e
+      if (e.localName === 'video') {
+        if (!e.videoWidth) return
+        from = document.createElement('canvas')
+        from.width = e.videoWidth
+        from.height = e.videoHeight
+        from.getContext('2d').drawImage(e, 0, 0)
+      }
+      const known = seen.of.get(e) || { key: seen.next++, last: '' }
+      seen.of.set(e, known)
+      const now = from.toDataURL()
+      out.key = known.key
+      out.shot = now === known.last ? 'same' : now
+      known.last = now
+    } catch {}
+  }
+
+  const drawn = ['checkbox', 'radio', 'range', 'color', 'file', 'image', 'date', 'time', 'month', 'week', 'datetime-local']
+  const read = ([e, dx, dy]) => {
+    const r = e.getBoundingClientRect(), c = getComputedStyle(e), kind = e.localName === 'input' ? e.type : e.localName
+    const out = { tag: e.localName.toUpperCase(), x: r.x + dx, y: r.y + dy, w: r.width, h: r.height, lines: [], color: c.color, fade: 1, caret: -1, pick: [], native: '', hot: e.matches(':active') ? 2 : +e.matches(':hover'), shot: '', key: 0 }
+    if (!r.width || kind === 'hidden' || e.localName === 'button' || e.closest('[data-private]')) return out
+    if (kind === 'canvas' || kind === 'video') return snapshot(e, out), out
+    if (kind === 'password' || /^cc-|password|one-time-code/.test(e.getAttribute('autocomplete') || '')) return out
+    const own = c.appearance !== 'none'
+    if (kind === 'progress' || kind === 'meter' || drawn.includes(kind)) return out.native = own || kind === 'file' ? 'all' : '', out
+    if (kind === 'select' && (e.multiple || e.size > 1)) {
+      for (const one of e.options) {
+        const at = one.getBoundingClientRect(), tall = Math.round(at.height)
+        if (at.height && at.bottom > r.top && at.top < r.bottom) out.lines.push({ text: one.label, x: at.x - r.x + n(getComputedStyle(one).paddingLeft), y: at.y - r.y, w: at.width, h: tall })
+      }
+      return out
+    }
+    if (kind === 'select' ? own : kind === 'textarea' && c.resize !== 'none') out.native = 'mark'
+
+    const named = { submit: 'Submit', reset: 'Reset' }
+    const value = kind === 'select' ? (e.selectedOptions[0] ? e.selectedOptions[0].label : '') : e.value || named[kind] || ''
+    const hint = !value && e.placeholder ? e.placeholder : ''
+    if (hint) {
+      const p = getComputedStyle(e, '::placeholder')
+      out.color = p.color
+      out.fade = n(p.opacity)
+    }
+    pen.font = [c.fontStyle, c.fontWeight, c.fontSize, c.fontFamily].join(' ')
+    pen.letterSpacing = c.letterSpacing === 'normal' ? '0px' : c.letterSpacing
+    const m = pen.measureText('x'), up = Math.round(m.fontBoundingBoxAscent), tall = up + Math.round(m.fontBoundingBoxDescent)
+    const size = t => pen.measureText(t).width
+    const left = n(c.borderLeftWidth) + n(c.paddingLeft) + (kind === 'select' && own ? 4 : 0), top = n(c.borderTopWidth) + n(c.paddingTop)
+    const wide = e.clientWidth - n(c.paddingLeft) - n(c.paddingRight), high = e.clientHeight - n(c.paddingTop) - n(c.paddingBottom)
+    const step = c.lineHeight === 'normal' ? tall : n(c.lineHeight), many = kind === 'textarea'
+
+    // A text area wraps like a paragraph. Each row remembers where in the text it starts.
+    const rows = []
+    if (many) {
+      let from = 0
+      for (const part of (hint || value).split('\\n')) {
+        let row = '', start = from
+        for (const word of part.split(/(?<= )/)) {
+          if (row && size((row + word).trimEnd()) > wide) {
+            rows.push({ text: row, from: start })
+            start += row.length
+            row = ''
+          }
+          row += word
+          while (row.length > 1 && size(row.trimEnd()) > wide) {
+            let fit = row.length - 1
+            while (fit > 1 && size(row.slice(0, fit)) > wide) fit--
+            rows.push({ text: row.slice(0, fit), from: start })
+            start += fit
+            row = row.slice(fit)
+          }
+        }
+        rows.push({ text: row, from: start })
+        from += part.length + 1
+      }
+    } else rows.push({ text: hint || value, from: 0 })
+
+    const place = (t, i) => {
+      const w = size(t), side = c.textAlign
+      const slack = /center/.test(side) ? (wide - w) / 2 : /right|end/.test(side) ? wide - w : 0
+      const y = Math.floor((step - tall) / 2) + (many ? top + i * step - e.scrollTop : top + (high - step) / 2)
+      return { text: t, x: left + slack - e.scrollLeft, y, w, h: tall }
+    }
+    out.lines = rows.map((row, i) => place(row.text, i))
+    if (e !== on || e.readOnly || kind === 'select' || hint && !rows[0].text) return out
+    let from = value.length, to = from
+    try { if (e.selectionEnd !== null) [from, to] = [e.selectionStart, e.selectionEnd] } catch {}
+    const across = at => {
+      const i = Math.max(rows.findLastIndex(row => row.from <= at), 0)
+      return [i, (hint ? place('', 0) : out.lines[i]).x + (hint ? 0 : size(rows[i].text.slice(0, at - rows[i].from)))]
+    }
+    const [row, x] = across(to)
+    if (from === to) {
+      out.caret = x
+      out.row = row
+    } else {
+      const [first, begin] = across(from)
+      for (let i = first; i <= row; i++) {
+        const { x: start, y, w, h } = out.lines[i], a = i === first ? begin : start, b = i === row ? x : start + w
+        if (b > a) out.pick.push([a, y, b - a, h])
+      }
+    }
+    return out
+  }
+
+  const picks = [], chosen = getSelection()
+  if (chosen.rangeCount && !chosen.isCollapsed) {
+    const range = chosen.getRangeAt(0), over = range.commonAncestorContainer
+    const texts = over.nodeType === 3 ? [over] : []
+    if (!texts.length) for (const all = document.createTreeWalker(over, 4); all.nextNode();) if (range.intersectsNode(all.currentNode)) texts.push(all.currentNode)
+    for (const t of texts) {
+      const part = document.createRange()
+      part.setStart(t, t === range.startContainer ? range.startOffset : 0)
+      part.setEnd(t, t === range.endContainer ? range.endOffset : t.length)
+      // The highlight is as tall as the line, not just the letters.
+      const line = n(getComputedStyle(t.parentElement).lineHeight)
+      if (t.data.trim() && !t.parentElement.closest('[data-private]')) for (const r of part.getClientRects()) {
+        const more = Math.max(line - r.height, 0)
+        picks.push([r.x, r.y - Math.floor(more / 2), r.width, r.height + more])
+      }
+    }
+  }
+  const from = picks.length ? chosen.getRangeAt(0).startContainer : on
+  // A page that says nothing about selected text gets the browser's own white on blue.
+  const mark = from && getComputedStyle(from.nodeType === 3 ? from.parentElement : from, '::selection')
+  const plain = !mark || mark.backgroundColor === 'rgba(0, 0, 0, 0)'
+  const pick = plain ? 'rgba(0, 65, 197, 0.8)' : mark.backgroundColor, pickInk = plain ? 'rgb(255, 255, 255)' : mark.color
+  done(JSON.stringify({ focused: !!on && on !== document.body, caret: on ? getComputedStyle(on).caretColor : '', rolled, fields: found.map(read), picks, pick, pickInk }))
+}))"
+
+/// The root's custom properties that hold colors, resolved by a canvas that never joins the page.
+pub const TOKENS: str = "() => {
+  const pen = new OffscreenCanvas(1, 1).getContext('2d'), out = []
+  for (const [name, value] of document.documentElement.computedStyleMap()) {
+    const v = String(value).trim()
+    if (!name.startsWith('--') || !CSS.supports('color', v)) continue
+    pen.fillStyle = v
+    out.push({ name, value: pen.fillStyle })
+  }
+  return JSON.stringify(out)
+}"
+
+/// Copies one element, in the state it is in, as markup that looks the same on an empty page.
+/// `face` says what comes along of its background and borders: `kept`, or `clear` when Cinema draws
+/// them itself, or nothing, which leaves the control the way the browser makes it.
+pub const SITTING: str = "function (face, wide, high) {
+  const wear = (to, from, names) => { for (const name of names) { const v = from.getPropertyValue(name); if (v) to.style.setProperty(name, v) } }
+  const style = getComputedStyle(this)
+  const box = ['color', 'color-scheme', 'direction', 'font-family', 'font-size', 'font-style', 'font-weight', 'letter-spacing', 'line-height', 'text-align',
+    'padding-top', 'padding-right', 'padding-bottom', 'padding-left']
+  const paint = ['background-color', 'background-image', 'background-size', 'background-position', 'background-repeat', 'background-clip', 'background-origin',
+    ...['top', 'right', 'bottom', 'left'].flatMap(side => ['width', 'style', 'color'].map(part => ['border', side, part].join('-'))),
+    ...['top-left', 'top-right', 'bottom-right', 'bottom-left'].map(corner => ['border', corner, 'radius'].join('-'))]
+  let copy
+  if (this.localName === 'svg') {
+    copy = this.cloneNode(true)
+    const inks = ['fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'stroke-opacity', 'stroke-dasharray', 'stroke-dashoffset',
+      'stroke-miterlimit', 'color', 'opacity', 'filter', 'clip-path', 'clip-rule', 'mask', 'mix-blend-mode', 'stop-color', 'stop-opacity', 'flood-color', 'flood-opacity',
+      'transform', 'transform-origin', 'transform-box', 'visibility', 'display', 'paint-order', 'vector-effect', 'marker-start', 'marker-mid', 'marker-end', 'd', 'cx', 'cy', 'r', 'rx', 'ry', 'x', 'y',
+      'font-family', 'font-size', 'font-style', 'font-weight', 'letter-spacing', 'text-anchor', 'dominant-baseline']
+    const mine = this.querySelectorAll('*'), theirs = copy.querySelectorAll('*')
+    mine.forEach((e, i) => { wear(theirs[i], getComputedStyle(e), inks); theirs[i].removeAttribute('class') })
+    wear(copy, style, ['fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin'])
+    // Bring along what it borrows from elsewhere in the page.
+    const extra = document.createElementNS('http://www.w3.org/2000/svg', 'defs'), have = new Set()
+    const borrow = root => {
+      for (const id of new Set(root.outerHTML.match(/(?<=(?:href=\"|url\\((?:&quot;|'|\"|))#)[^\"'&)]+/g))) {
+        if (have.has(id) || copy.querySelector('#' + CSS.escape(id))) continue
+        have.add(id)
+        const lent = document.getElementById(id)
+        if (lent) { const one = lent.cloneNode(true); extra.append(one); borrow(one) }
+      }
+    }
+    borrow(copy)
+    if (extra.childNodes.length) copy.prepend(extra)
+  } else {
+    copy = this.cloneNode(false)
+    copy.style.cssText = ''
+    wear(copy, style, ['accent-color', 'appearance', 'resize'])
+    if (this.localName === 'select') copy.append(document.createElement('option'))
+    if (this.localName === 'input') {
+      const words = !['checkbox', 'radio', 'range', 'color', 'file', 'date', 'time', 'month', 'week', 'datetime-local'].includes(this.type)
+      if (this.type !== 'file') copy.setAttribute('value', words ? '' : this.value)
+      if (words) copy.removeAttribute('placeholder')
+      copy.toggleAttribute('checked', this.checked)
+      if (this.indeterminate) copy.setAttribute('data-mixed', '')
+    }
+    // These keep their own look whatever the page says about backgrounds and borders.
+    if (/^(checkbox|radio|range)$$/.test(this.type) || /^(progress|meter)$$/.test(this.localName)) face = ''
+    if (this.type === 'color' && /^rgb\\((239, 239, 239|107, 107, 107)\\)$$/.test(style.backgroundColor)) face = ''
+    const hot = this.matches(':active') ? 2 : +this.matches(':hover')
+    if (hot) copy.setAttribute('data-hot', hot)
+  }
+  for (const name of ['id', 'class', 'name', 'data-layer', 'autofocus']) copy.removeAttribute(name)
+  wear(copy, style, face === 'kept' ? [...box, ...paint] : box)
+  if (face === 'clear') {
+    copy.style.cssText += ';background:none;border-color:transparent'
+    wear(copy, style, paint.filter(name => /width|radius/.test(name) || name.endsWith('style')))
+  }
+  copy.style.cssText += ';outline:none;box-sizing:border-box;margin:0;display:block;position:static;animation:none;transition:none;width:' + wide + 'px;height:' + high + 'px'
+  return copy.outerHTML
+}"
+
+/// The empty page that pictures are made on.
+pub const DARKROOM: str = "() => {
+  document.documentElement.innerHTML = '<head></head><body style=\"margin:0\"><style>*{-webkit-font-smoothing:auto}</style><div id=\"tray\"></div></body>'
+  return ''
+}"
+
+/// Puts markup on the empty page and waits until it has settled. Answers with the size of what is
+/// there, for text whose size nobody knows yet.
+pub const DEVELOP: str = "async () => {
+  const tray = document.getElementById('tray')
+  const html = %
+  await Promise.all([...html.matchAll(/data:image\\/[^\"'&)]+/g)].map(async ([src]) => { const i = new Image(); i.src = src; await i.decode().catch(() => {}) }))
+  tray.innerHTML = html
+  for (const e of tray.querySelectorAll('[data-mixed]')) e.indeterminate = true
+  await Promise.all([...tray.querySelectorAll('img')].map(i => i.decode().catch(() => {})))
+  await document.fonts.ready
+  await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
+  const word = tray.querySelector('[data-word]')
+  if (!word) return ''
+  const base = tray.querySelector('[data-base]').getBoundingClientRect(), r = word.getBoundingClientRect()
+  return JSON.stringify([r.x, r.y, r.width, r.height, base.bottom])
+}"
+
+/// Waits until the page has been painted again.
+pub const SETTLE: str = "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(''))))"

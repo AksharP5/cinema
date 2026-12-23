@@ -1,0 +1,42 @@
+namespace cinema
+
+test "filters the painter knows are read, and the rest are refused" {
+    assert parse_filters("blur(4px) saturate(1.5) drop-shadow(rgb(0, 0, 0) 0px 2px 4px)") is .Some(list) && list.len() == 3
+    assert parse_filters("none") is .Some(list) && list.is_empty()
+    assert parse_filters("url(\"#goo\")") is .None
+}
+
+test "a grayscale filter evens out the colors and keeps transparency" {
+    let c = Canvas.new(2, 1)
+    c.px[0] = premultiply(Color { r: 200, g: 40, b: 90, a: 255 }, 1.0)
+    let .Some(list) = parse_filters("grayscale(1)") else { assert false; return }
+    let out = c.filtered(list, 1.0, false)
+    assert out.px[0] & 255 == (out.px[0] >> 8) & 255 && out.px[0] >> 24 == 255
+    assert out.px[1] == 0
+}
+
+test "blend modes at their ends" {
+    let (white, black) = (0xffffffffu32, 0xff000000u32)
+    assert blend_over("multiply", white, black) == black && blend_over("multiply", black, white) == black
+    assert blend_over("screen", black, white) == white && blend_over("difference", white, white) == black
+}
+
+test "a clip path is measured from its own box" {
+    let b = Box { x0: 10.0, y0: 20.0, x1: 110.0, y1: 70.0 }
+    let .Some(path) = clip_shape("polygon(50% 0%, 100% 100%, 0% 100%)", b, 1.0) else { assert false; return }
+    assert path.cmds[0] is .Move { x, y } && x == 60.0 && y == 20.0
+    assert path.cmds[1] is .Line { x, y } && x == 110.0 && y == 70.0
+    assert clip_shape("url(\"#mask\")", b, 1.0) is .None
+}
+
+test "a lens puts every corner of a turned box where the browser did" {
+    let q: [f64; 8] = [236.0, 107.0, 323.0, 98.0, 323.0, 228.0, 236.0, 218.0]
+    let m = Lens.onto(0.0, 0.0, 90.0, 120.0, q)
+    let at: [(f64, f64); 4] = [(0.0, 0.0), (90.0, 0.0), (90.0, 120.0), (0.0, 120.0)]
+    for i in 0..4u64 {
+        let (x, y) = m.apply(at[i].0, at[i].1)
+        assert (x - q[i * 2]).abs() < 1e-6 && (y - q[i * 2 + 1]).abs() < 1e-6
+        let (u, v) = m.inverse().apply(x, y)
+        assert (u - at[i].0).abs() < 1e-6 && (v - at[i].1).abs() < 1e-6
+    }
+}

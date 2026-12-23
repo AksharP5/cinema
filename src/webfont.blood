@@ -21,10 +21,23 @@ priv fn push_u32(mut out: Vec<u8>, v: u32) {
     push_u16(mut out, v & 0xffff)
 }
 
-/// The TrueType font inside a web font. Anything else comes back as it is, and a damaged web font
-/// as nothing.
-pub fn unpack_font(move data: Vec<u8>) -> Vec<u8> {
+/// One plain font out of a web font, or out of a collection, where `index` says which. Anything else
+/// comes back as it is, and a damaged font as nothing.
+pub fn unpack_font(move data: Vec<u8>, index: u64) -> Vec<u8> {
     if data.len() < 48 { return data }
+    if data[0..4].eq(b"ttcf") {
+        if index >= u32_at(data, 8).to_u64() { return [] }
+        let base = u32_at(data, 12 + index * 4).to_u64()
+        let tables: Vec<Table> = []
+        for i in 0..u16_at(data, base + 4).to_u64() {
+            let entry = base + 12 + i * 16
+            let start = u32_at(data, entry + 8).to_u64()
+            let size = u32_at(data, entry + 12).to_u64()
+            if entry + 16 > data.len() || start > data.len() || size > data.len() - start { return [] }
+            tables.push(Table { tag: data[entry..entry + 4].to_vec(), data: data[start..start + size].to_vec() })
+        }
+        return sfnt(u32_at(data, base), tables)
+    }
     let found = if data[0..4].eq(b"wOFF") { woff(data) } else if data[0..4].eq(b"wOF2") { woff2(data) } else { return data }
     sfnt(u32_at(data, 4), found ?? return [])
 }

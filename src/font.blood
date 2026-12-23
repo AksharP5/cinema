@@ -1,4 +1,4 @@
-/// TrueType fonts: which glyph draws a character, how far it advances, how pairs are kerned, and
+/// OpenType fonts: which glyph draws a character, how far it advances, how pairs are kerned, and
 /// the outline itself. A damaged font reads as zeros rather than failing.
 namespace cinema
 
@@ -12,6 +12,8 @@ pub struct Font {
     long_loca: bool
     cmap: u64
     glyf: u64
+    /// Set when the outlines are PostScript, which live in a table of their own.
+    postscript: Option<PostScript>
     loca: u64
     hmtx: u64
     /// Where the pair-kerning subtables start, by lookup.
@@ -60,7 +62,8 @@ pub fn Font.parse(move data: Vec<u8>, weight: u32, size: f32) -> Option<Font> {
     let maxp = table(b, base, "maxp")
     let cmap = table(b, base, "cmap")
     let glyf = table(b, base, "glyf")
-    if head == 0 || hhea == 0 || cmap == 0 || glyf == 0 || u16_at(b, head + 18) == 0 { return .None }
+    let postscript = read_postscript(b, table(b, base, "CFF "))
+    if head == 0 || hhea == 0 || cmap == 0 || (glyf == 0 && (postscript is .None)) || u16_at(b, head + 18) == 0 { return .None }
     let ascent = i16_at(b, hhea + 4)
     let descent = 0 - i16_at(b, hhea + 6)
     // Browsers prefer the typographic metrics when the font asks for them.
@@ -91,7 +94,7 @@ pub fn Font.parse(move data: Vec<u8>, weight: u32, size: f32) -> Option<Font> {
     let nudges = if gdef != 0 && u16_at(b, gdef + 2) >= 3 && u32_at(b, gdef + 14) != 0 { gdef + u32_at(b, gdef + 14).to_u64() } else { 0 }
     .Some(Font {
         data: move data, per_em, ascent: ascent.to_f32() / per_em, descent: descent.to_f32() / per_em
-        glyphs, metrics, long_loca, cmap: best, glyf, loca, hmtx, pairs: move pairs, swaps: move swaps, lookups, variation: move variation, nudges
+        glyphs, metrics, long_loca, cmap: best, glyf, postscript: move postscript, loca, hmtx, pairs: move pairs, swaps: move swaps, lookups, variation: move variation, nudges
     })
 }
 
@@ -245,6 +248,7 @@ priv fn Font.pair(f: Font, lookup: [u64], left: u32, right: u32) -> f32 {
 
 /// The glyph's outline in ems, with y running down from the baseline.
 pub fn Font.outline(f: Font, glyph: u32) -> svg.PathBuf {
+    if f.postscript is .Some(p) { return p.outline(f.data, glyph, 1.0 / f.per_em.to_f64()) }
     let out = svg.path_buf_new(32)
     f.trace(glyph, svg.tf_scale(1.0 / f.per_em.to_f64(), -1.0 / f.per_em.to_f64()), 0, mut out)
     out

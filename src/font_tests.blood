@@ -20,6 +20,36 @@ test "a master fades out toward the edges of its range" {
 }
 
 test "a damaged font is turned away rather than read" {
-    assert unpack_font(b"wOF2 and then nothing that makes any sense at all, really".to_vec()).is_empty()
+    assert unpack_font(b"wOF2 and then nothing that makes any sense at all, really".to_vec(), 0).is_empty()
     assert Font.parse(b"\x00\x01\x00\x00 too short".to_vec(), 400, 16.0) is .None
+}
+
+test "a PostScript glyph runs its program, shared pieces and all" {
+    // A width, a move, three sides of a square out of a shared piece, then a curve.
+    let cff: [u8; 45] = [
+        0, 1, 0, 4, 1, 0, 0, 0, 1, 1, 1, 3, 164, 17, 0, 0, 0, 1, 1, 1, 6, 239, 239, 39, 6, 11, 0, 1, 1, 1, 15
+        146, 149, 159, 21, 32, 29, 139, 189, 139, 139, 189, 189, 8, 14,
+    ]
+    let .Some(p) = read_postscript(cff, 1) else { assert false; return }
+    let out = p.outline(cff, 0, 1.0)
+    assert out.cmds.len() == 6
+    assert out.cmds[0] is .Move { x, y } && x == 10.0 && y == 0.0 - 20.0
+    assert out.cmds[3] is .Line { x, y } && x == 10.0 && y == 0.0 - 120.0
+    assert out.cmds[4] is .Cubic { x, y, .. } && x == 60.0 && y == 0.0 - 220.0
+    // A program cut short stops instead of running on.
+    assert p.outline(cff[..36], 0, 1.0).cmds.len() == 2
+}
+
+test "text is split where one font runs out of letters" {
+    // A map of characters with one entry, for plain letters.
+    let map: [u8; 28] = [0, 12, 0, 0, 0, 0, 0, 28, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 32, 0, 0, 0, 126, 0, 0, 0, 1]
+    let font = Font {
+        data: map.to_vec(), per_em: 1000.0, ascent: 1.0, descent: 0.2, glyphs: 100, metrics: 0, long_loca: false
+        cmap: 0, glyf: 0, postscript: .None, loca: 0, hmtx: 0, pairs: [], swaps: [], lookups: 0, variation: .None, nudges: 0
+    }
+    let parts = font.stretches("Tide \u{1F6A2}\u{FE0F} \u{645}\u{631} \u{62D}\u{628} ok")
+    // The emoji takes its selector along, and two joined words the space between them.
+    let want = [(false, "Tide "), (true, "\u{1F6A2}\u{FE0F}"), (false, " "), (true, "\u{645}\u{631} \u{62D}\u{628}"), (false, " ok")]
+    assert parts.len() == want.len()
+    for i in 0..want.len() { assert parts[i].sort == want[i].0 && parts[i].text == want[i].1 }
 }

@@ -13,7 +13,7 @@ pub struct CaptureOptions {
     pub reference: bool = false
 }
 
-priv struct Recorder {
+pub struct Recorder {
     browser: Browser
     take: Take
     naming: Naming
@@ -24,6 +24,8 @@ priv struct Recorder {
     /// Commands sent but not yet answered.
     waiting: Vec<u64>
     last_raw: Vec<u8>
+    /// How much work the page had done by the last look at its layout.
+    effort: f64
     last_shot: Vec<u8>
     shots: u32
     reference: bool
@@ -38,18 +40,14 @@ priv struct Recorder {
     /// Which files in the take hold them, and which of those have a cut for each letter size.
     files: Map<str, str>
     sized: Set<str>
+    /// Text in form fields, whose fonts can only be looked up in the darkroom.
+    enclosed: Vec<FontUse>
+    /// Faces found through text that may not have used the style's first choice of font.
+    spare: Vec<Face>
+    /// The latest picture of each canvas and video, and how many there have been.
+    shown: Map<u64, str>
+    films: u32
 }
-
-/// Finds a target: by `data-layer`, then `id`, then CSS selector, then by exact visible text.
-priv const FIND: str = "() => { const want = %; if (want === 'page') return JSON.stringify([innerWidth / 2, innerHeight / 2]); const shown = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }; let all = []; for (const q of [`[data-layer=\"$${CSS.escape(want)}\"]`, `#$${CSS.escape(want)}`, want]) { try { all = [...document.querySelectorAll(q)].filter(shown) } catch {} if (all.length) break } if (!all.length) all = [...document.querySelectorAll('body *')].filter(e => shown(e) && e.children.length === 0 && e.textContent.trim() === want); if (!all.length) return ''; const r = all[0].getBoundingClientRect(); return JSON.stringify([r.x + r.width / 2, r.y + r.height / 2]) }"
-
-/// What form fields show, which the browser leaves out of its layout report: the text, where each
-/// line stands, and the text cursor. Private fields answer with nothing. It answers from inside an
-/// animation frame, so by then every animation has caught up with the clock.
-priv const FIELDS: str = "() => new Promise(done => requestAnimationFrame(() => { const pen = new OffscreenCanvas(1, 1).getContext('2d'), n = parseFloat, on = document.activeElement; const fields = [...document.querySelectorAll('input,textarea,select')].map(e => { const c = getComputedStyle(e), kind = e.localName === 'input' ? e.type : e.localName, out = { lines: [], color: c.color, fade: 1, caret: -1, native: '' }; if (!e.offsetWidth || kind === 'hidden') return out; if (kind === 'password' || e.closest('[data-private]') || /^cc-|password|one-time-code/.test(e.getAttribute('autocomplete') || '')) return out; if (['checkbox', 'radio', 'range', 'color', 'file', 'image', 'date', 'time', 'month', 'week', 'datetime-local'].includes(kind)) { if (c.appearance !== 'none') out.native = kind; return out } const value = kind === 'select' ? (e.selectedOptions[0] ? e.selectedOptions[0].label : '') : e.value, hint = !value && e.placeholder ? e.placeholder : ''; if (hint) { const p = getComputedStyle(e, '::placeholder'); out.color = p.color; out.fade = n(p.opacity) } pen.font = `$${c.fontStyle} $${c.fontWeight} $${c.fontSize} $${c.fontFamily}`; pen.letterSpacing = c.letterSpacing === 'normal' ? '0px' : c.letterSpacing; const m = pen.measureText('x'), up = Math.round(m.fontBoundingBoxAscent), tall = up + Math.round(m.fontBoundingBoxDescent), size = t => pen.measureText(t).width; const r = e.getBoundingClientRect(), k = r.width / e.offsetWidth, left = n(c.borderLeftWidth) + n(c.paddingLeft), top = n(c.borderTopWidth) + n(c.paddingTop); const wide = e.clientWidth - n(c.paddingLeft) - n(c.paddingRight), high = e.clientHeight - n(c.paddingTop) - n(c.paddingBottom); const step = c.lineHeight === 'normal' ? tall : n(c.lineHeight), many = kind === 'textarea', rows = []; if (many) { for (const part of (hint || value).split('\\n')) { let row = ''; for (const word of part.split(/(?<= )/)) { if (row && size((row + word).trimEnd()) > wide) { rows.push(row); row = '' } row += word } rows.push(row) } } else rows.push(hint || value); const place = (t, i) => { const w = size(t), slack = ['center', '-webkit-center'].includes(c.textAlign) ? (wide - w) / 2 : ['right', 'end'].includes(c.textAlign) ? wide - w : 0; const y = Math.floor((step - tall) / 2) + (many ? top + i * step - e.scrollTop : top + (high - step) / 2); return { text: t, x: r.x + (left + slack - e.scrollLeft) * k, y: r.y + y * k, w: w * k, h: tall * k } }; out.lines = rows.map(place); if (e === on && !e.readOnly && kind !== 'select' && (!many || rows.length === 1)) { let at = value.length; try { if (e.selectionStart === e.selectionEnd && e.selectionEnd !== null) at = e.selectionEnd; else if (e.selectionEnd !== null) at = -1 } catch {} if (at >= 0) out.caret = place(hint ? '' : rows[0], 0).x + size(value.slice(0, at)) * k } return out }); done(JSON.stringify({ focused: !!on && on !== document.body, caret: on ? getComputedStyle(on).caretColor : '', fields })) }))"
-
-/// The root's custom properties that hold colors, resolved by a canvas that never joins the page.
-priv const TOKENS: str = "() => { const pen = new OffscreenCanvas(1, 1).getContext('2d'); const out = []; for (const [name, value] of document.documentElement.computedStyleMap()) { const v = String(value).trim(); if (name.startsWith('--') && CSS.supports('color', v)) { pen.fillStyle = v; out.push({ name, value: pen.fillStyle }) } } return JSON.stringify(out) }"
 
 /// The address to open for what the person typed: a file becomes `file://`, and a web address must
 /// be on this machine or one the person allowed.
@@ -87,24 +85,33 @@ priv fn payload(raw: [u8]) -> [u8] from { raw } {
 }
 
 priv fn Recorder.look(mut r: Recorder) needs { std.sys.Fs } fails { Fault } {
-    let shown = r.browser.ask(FIELDS)?
+    let shown = r.browser.ask(PARTS)?
     let form = std.json.decode<Form>(shown) ?? Form {}
+    for f in mut form.fields {
+        if f.shot.starts_with("data:") {
+            f.shot = r.keep_picture(f.key, f.shot)?
+        } else if f.shot == "same" { f.shot = r.shown.lookup(f.key) ?? "" }
+    }
     let caret: str = ""
-    for f in form.fields { if f.caret >= 0.0 { caret = "${f.caret} ${f.lines[0].text}" } }
+    for f in form.fields { if f.caret >= 0.0 { caret = "${f.caret} ${f.lines[f.row].text}" } }
     if caret != r.caret {
         r.caret = caret
         r.caret_since = r.now()
     }
     // The text cursor blinks on the page's clock, half a second each way.
     let blink = (r.now() - r.caret_since) % 1000 >= 500
-    let raw = r.browser.call("DOMSnapshot.captureSnapshot", snapshot_params())?
     shown.push(if blink { "off" } else { "on" })
-    if !payload(raw).eq(payload(r.last_raw)) || shown != r.last_form || r.take.scenes.is_empty() {
+    let effort = r.browser.effort()?
+    let raw: Vec<u8> = if effort == r.effort && shown == r.last_form { [] } else { r.browser.call("DOMSnapshot.captureSnapshot", snapshot_params())? }
+    r.effort = effort
+    if raw.len() > 0 && (!payload(raw).eq(payload(r.last_raw)) || shown != r.last_form) {
         let c = std.json.Cursor.new(raw)
         let snap = try { c.field("result")?.decode<Snapshot>()? } catch {
             e => fail Fault { msg: "cannot read the page's layout: ${e.format()}" }
         }
-        let scene = read_scene(move snap, form, blink, mut r.naming, mut r.take)
+        let turned = r.find_turned(snap)?
+        let scene = read_scene(move snap, form, turned, blink, mut r.naming, mut r.take)
+        r.seat_sitters(mut scene)?
         let same = r.take.scenes.len() > 0 && r.take.scenes[r.take.scenes.len() - 1].layers == scene.layers
         if !same { r.take.scenes.push(move scene) }
         r.last_raw = move raw
@@ -115,6 +122,35 @@ priv fn Recorder.look(mut r: Recorder) needs { std.sys.Fs } fails { Fault } {
     let shot: Option<u32> = if r.reference { .Some(r.photograph()?) } else { .None }
     let t = r.now()
     r.take.frames.push(Frame { t, scene, focus: r.focus.clone(), shot })
+}
+
+/// Saves what a canvas or video shows now, and answers with the file.
+priv fn Recorder.keep_picture(mut r: Recorder, key: u64, address: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let file = "images/film-${r.films}.png"
+    r.films += 1
+    let bytes = r.resource(address)?
+    write_file("${r.dir}/$file", bytes)?
+    r.shown.insert(key, file.clone())
+    file
+}
+
+/// Asks where transforms really put the corners of what they turn.
+priv fn Recorder.find_turned(mut r: Recorder, snap: Snapshot) -> Map<u64, Turned> fails { Fault } {
+    let out: Map<u64, Turned> = Map.new()
+    let asked: Vec<(u64, bool, u64)> = []
+    for (node, is_text) in turned_nodes(snap) { asked.push((node, is_text, r.browser.send(if is_text { "DOM.getContentQuads" } else { "DOM.getBoxModel" }, "{\"backendNodeId\":$node}")?)) }
+    for (node, is_text, id) in asked {
+        let raw = r.browser.reply(id) catch { _ => continue }
+        let _ = try {
+            let c = std.json.Cursor.new(raw).field("result")?
+            if is_text { out.insert(node, Turned { w: 0.0, h: 0.0, corners: c.field("quads")?.decode<Vec<Vec<f64>>>()? }) } else {
+                let model = c.field("model")?
+                let quad = model.field("border")?.decode<Vec<f64>>()?
+                out.insert(node, Turned { w: model.field("width")?.as_f64()?, h: model.field("height")?.as_f64()?, corners: [move quad] })
+            }
+        }
+    }
+    out
 }
 
 priv fn Recorder.find_focus(mut r: Recorder, focused: bool) fails { Fault } {
@@ -267,19 +303,19 @@ priv fn Recorder.perform(mut r: Recorder, step: Step) needs { std.sys.Fs } fails
     }
 }
 
-/// The file extension its first bytes call for, or `.None` for a kind the painter cannot read.
+/// The file extension its first bytes call for, or `.None` for something that is not a font.
 priv fn font_kind(bytes: [u8]) -> Option<str> {
     if bytes.len() < 4 { return .None }
     if bytes[0..4].eq(b"\x00\x01\x00\x00") || bytes[0..4].eq(b"true") || bytes[0..4].eq(b"ttcf") { return .Some("ttf") }
-    .None
+    if bytes[0..4].eq(b"OTTO") { .Some("otf") } else { .None }
 }
 
 /// A web font the page has loaded.
 priv struct Loaded { family: str, italic: bool, light: u32, heavy: u32, latin: bool, src: str }
 
 /// Copies the font behind each text style into the take. Web fonts come out of the page's own
-/// memory; local ones are looked up with fontconfig.
-priv fn Recorder.collect_fonts(mut r: Recorder) needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+/// memory; local ones are looked up with fontconfig. `done` says the recording is over.
+priv fn Recorder.collect_fonts(mut r: Recorder, done: bool) needs { std.sys.Fs, std.sys.Process } fails { Fault } {
     for raw in r.browser.drain("CSS.fontsUpdated") {
         let _ = try {
             if std.json.Cursor.new(raw).field("params")?.get_field("font")? is .Some(f) {
@@ -298,19 +334,15 @@ priv fn Recorder.collect_fonts(mut r: Recorder) needs { std.sys.Fs, std.sys.Proc
     for use in move std.mem.take(mut r.naming.fonts) {
         let raw = r.browser.call("DOM.getDocument", "{\"depth\":0}")?
         raw = r.browser.call("DOM.pushNodesByBackendIdsToFrontend", "{\"backendNodeIds\":[${use.node}]}")?
-        let (name, custom) = try {
-            let node = std.json.Cursor.new(raw).field("result")?.field("nodeIds")?.index(0)?.as_u64()?
-            raw = r.browser.call("CSS.getPlatformFontsForNode", "{\"nodeId\":$node}")?
-            let best: (str, bool, f64) = ("", false, 0.0)
-            let list = std.json.Cursor.new(raw).field("result")?.field("fonts")?
-            while list.next_elem()? is .Some(f) {
-                let count = f.field("glyphCount")?.as_f64()?
-                if count > best.2 { best = (f.str_or("postScriptName", "")?, f.bool_or("isCustomFont", false)?, count) }
+        let node = try { std.json.Cursor.new(raw).field("result")?.field("nodeIds")?.index(0)?.as_u64()? } catch { _ => 0 }
+        let (name, custom) = r.font_of(node)?
+        if name.is_empty() {
+            custom = for s in r.sheets { if use.family.contains(s.family) { break true } } else { false }
+            if !custom && !done {
+                r.enclosed.push(use.clone())
+                continue
             }
-            (best.0.clone(), best.1)
-        } catch {
-            Fault { msg } => fail Fault { msg }
-            _ => ("", false)
+            name = if custom { use.family.clone() } else { r.font_in_darkroom(use)? }
         }
         let source = name.clone()
         if custom {
@@ -326,9 +358,9 @@ priv fn Recorder.collect_fonts(mut r: Recorder) needs { std.sys.Fs, std.sys.Proc
         }
         let file = r.files.get(source) ?? ""
         if file.is_empty() {
-            let bytes = unpack_font(if custom { r.resource(source)? } else { local_font(name) })
+            let bytes = if custom { unpack_font(r.resource(source)?, 0) } else { local_font(name) }
             let .Some(kind) = font_kind(bytes) else {
-                r.naming.gap(mut r.take, "the font `$name` is not a TrueType file, so its text is not drawn")
+                r.naming.gap(mut r.take, "the font `$name` can't be read, so its text is not drawn")
                 continue
             }
             file = "fonts/${r.files.len()}.$kind"
@@ -338,21 +370,54 @@ priv fn Recorder.collect_fonts(mut r: Recorder) needs { std.sys.Fs, std.sys.Proc
         }
         let size = if r.sized.contains(file) { use.size } else { 0.0f32 }
         let face = Face { family: use.family, weight: use.weight, italic: use.italic, size, file }
-        if !r.take.faces.contains(face) { r.take.faces.push(move face) }
+        if use.sure { if !r.take.faces.contains(face) { r.take.faces.push(move face) } } else { r.spare.push(move face) }
     }
+}
+
+/// The name of the font most of a node's text is set in, and whether the page brought it.
+priv fn Recorder.font_of(mut r: Recorder, node: u64) -> (str, bool) fails { Fault } {
+    if node == 0 { return ("", false) }
+    let raw = r.browser.call("CSS.getPlatformFontsForNode", "{\"nodeId\":$node}")?
+    let best: (str, bool, f64) = ("", false, 0.0)
+    let _ = try {
+        let list = std.json.Cursor.new(raw).field("result")?.field("fonts")?
+        while list.next_elem()? is .Some(f) {
+            let count = f.field("glyphCount")?.as_f64()?
+            if count > best.2 { best = (f.str_or("postScriptName", "")?, f.bool_or("isCustomFont", false)?, count) }
+        }
+    }
+    (best.0.clone(), best.1)
+}
+
+/// The font a style calls for, found by setting some text in it.
+priv fn Recorder.font_in_darkroom(mut r: Recorder, use: FontUse) -> str needs { std.sys.Fs } fails { Fault } {
+    r.browser.enter_darkroom()?
+    r.browser.call("DOM.enable", "{}")?
+    r.browser.call("CSS.enable", "{}")?
+    let html = "<span id=\"word\" style=\"font:${if use.italic { "italic" } else { "normal" }} ${use.weight} 16px ${use.family.replace("\"", "'")}\">Hamburg</span>"
+    let _ = r.browser.ask(DEVELOP.replace("%", std.json.encode(html)))?
+    let raw = r.browser.call("DOM.getDocument", "{\"depth\":0}")?
+    let root = try { std.json.Cursor.new(raw).field("result")?.field("root")?.field("nodeId")?.as_u64()? } catch { _ => 0 }
+    raw = r.browser.call("DOM.querySelector", "{\"nodeId\":$root,\"selector\":\"#word\"}")?
+    let (name, _) = r.font_of(try { std.json.Cursor.new(raw).field("result")?.field("nodeId")?.as_u64()? } catch { _ => 0 })?
+    r.browser.leave_darkroom()
+    name
 }
 
 priv fn local_font(name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
     let command = std.sys.Command {
-        program: "fc-list", args: ["-f", "%{file}\n", ":postscriptname=$name"], cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 5_000_000_000
+        program: "fc-list", args: ["-f", "%{index} %{file}\n", ":postscriptname=$name"], cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 5_000_000_000
     }
     let found = try { std.sys.run_bytes(command, 4096)?.stdout } catch { _ => [] }
     let list = std.text.from_utf8_lossy(found)
-    std.sys.Fs.read(list[..list.find("\n") ?? list.len()]) ?? []
+    let first = list[..list.find("\n") ?? list.len()].clone()
+    let gap = first.find(" ") ?? return []
+    // One file can hold several fonts. The upper bits of the index name a cut of a variable one.
+    unpack_font(std.sys.Fs.read(first[gap + 1..]) ?? [], (std.num.parse_u64(first[..gap]) ?? 0) & 0xffff)
 }
 
 /// What the page already loaded from `url`.
-priv fn Recorder.resource(mut r: Recorder, url: str) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+pub fn Recorder.resource(mut r: Recorder, url: str) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
     if url.starts_with("data:") {
         let comma = url.find(",") ?? return []
         if !url[..comma].ends_with(";base64") { return [] }
@@ -399,7 +464,14 @@ priv fn Recorder.collect_images(mut r: Recorder) needs { std.sys.Fs } fails { Fa
     for one in move std.mem.take(mut r.naming.images) {
         let bytes = r.resource(one.url)?
         let text = std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 400)])
-        if text.contains("<svg") { markup.insert(one.file.clone(), std.text.from_utf8_lossy(bytes)) } else if (try image.inspect(bytes, image.Caps.default())).is_err() {
+        if text.contains("<svg") {
+            let whole = std.text.from_utf8_lossy(bytes)
+            // Only the plainest drawings can be read as shapes. The browser draws the rest.
+            if is_plain_svg(whole) { markup.insert(one.file.clone(), whole) } else {
+                let print = r.naming.print("<img style=\"display:block;width:${one.w}px;height:${one.h}px;object-fit:contain\" src=\"${data_url(bytes)}\">", one.w, one.h)
+                markup.insert(one.file.clone(), "?$print")
+            }
+        } else if (try image.inspect(bytes, image.Caps.default())).is_err() {
             r.naming.gap(mut r.take, "an image could not be read back from the page and is left blank")
         } else { write_file("${r.dir}/${one.file}", bytes)? }
     }
@@ -407,8 +479,10 @@ priv fn Recorder.collect_images(mut r: Recorder) needs { std.sys.Fs } fails { Fa
     for scene in mut r.take.scenes {
         for layer in mut scene.layers {
             if markup.lookup(layer.image) is .Some(svg) {
-                layer.svg = svg
-                layer.image = ""
+                if svg.starts_with("?") { layer.image = svg[1..].clone() } else {
+                    layer.svg = svg
+                    layer.image = ""
+                }
             }
         }
     }
@@ -416,7 +490,7 @@ priv fn Recorder.collect_images(mut r: Recorder) needs { std.sys.Fs } fails { Fa
 
 /// Records `address` while following `steps`, into the folder `dir`. `progress` is told the time.
 pub fn capture(address: str, steps: [Step], dir: str, options: CaptureOptions, progress: (u64) -> ()) -> Take needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
-    for sub in ["fonts", "images", "reference"] {
+    for sub in ["fonts", "images", "prints", "reference"] {
         std.sys.Fs.make_dir_all("$dir/$sub") catch { e => fail Fault { msg: "cannot create $e" } }
     }
     let r = Recorder {
@@ -425,12 +499,13 @@ pub fn capture(address: str, steps: [Step], dir: str, options: CaptureOptions, p
         naming: Naming {}
         ticks: 0, fps: options.fps, network: true
         pointer: (options.width.to_f32() * 0.62, options.height.to_f32() * 0.72)
-        waiting: [], last_raw: [], last_shot: [], shots: 0, reference: options.reference, dir: dir.clone()
-        last_form: "", caret: "", caret_since: 0, focus: "", sheets: [], files: Map.new(), sized: Set.new()
+        waiting: [], last_raw: [], effort: -1.0, last_shot: [], shots: 0, reference: options.reference, dir: dir.clone()
+        last_form: "", caret: "", caret_since: 0, focus: "", sheets: [], files: Map.new(), sized: Set.new(), enclosed: [], spare: [], shown: Map.new(), films: 0
     }
     defer Recorder.close(move r)
     r.browser.call("DOM.enable", "{}")?
     r.browser.call("CSS.enable", "{}")?
+    r.browser.call("Performance.enable", "{}")?
     // The page loads on its own clock too, and settles for a second before the first frame.
     r.queue("Page.navigate", "{\"url\":${std.json.encode(address)}}")?
     r.mouse("mouseMoved", false)?
@@ -446,13 +521,22 @@ pub fn capture(address: str, steps: [Step], dir: str, options: CaptureOptions, p
     r.look()?
     for step in steps {
         r.perform(step)?
-        r.collect_fonts()?
+        r.collect_fonts(false)?
         progress(r.now())
     }
     r.take.duration = r.now()
     r.collect_images()?
+    r.naming.fonts = std.mem.take(mut r.enclosed)
+    r.collect_fonts(true)?
+    r.develop()?
+    for face in move std.mem.take(mut r.spare) {
+        if !(for f in r.take.faces { if f.family == face.family && f.weight == face.weight && f.italic == face.italic { break true } } else { false }) { r.take.faces.push(move face) }
+    }
+    for file in r.files.values() {
+        if !(for f in r.take.faces { if f.file == file { break true } } else { false }) { let _ = try std.sys.Fs.remove("$dir/$file") }
+    }
     r.take.dir = dir.clone()
-    for what in load_fonts(r.take)?.missing(r.take) { r.naming.gap(mut r.take, what) }
+    r.cast_sorts()?
     if r.reference && r.naming.hid { r.naming.gap(mut r.take, "text marked `data-private` is left out, but the reference pictures show it") }
     write_file("$dir/take.json", std.bytes.Bytes.into_vec(r.take.encode()))?
     std.mem.replace(mut r.take, Take { width: 0, height: 0 })

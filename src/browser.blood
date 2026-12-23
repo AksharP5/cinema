@@ -9,7 +9,13 @@ pub struct Browser {
     priv profile: str
     priv inbox: std.bytes.Bytes
     priv next: u64
+    /// What each command asked for, to name the one that goes wrong.
+    priv asked: Vec<str>
     priv session: str
+    /// The tab that is not in front, once there are two.
+    priv other: str
+    /// Where Cinema's scripts run in each tab.
+    priv worlds: Map<str, u64>
     /// Messages that arrived while something else was being waited for.
     priv kept: Vec<Message>
 }
@@ -68,6 +74,7 @@ pub fn Browser.open(asked: str, width: u32, height: u32, hosts: [str]) -> Browse
         "--disable-lcd-text", "--force-color-profile=srgb", "--hide-scrollbars",
         "--run-all-compositor-stages-before-draw", "--disable-threaded-animation", "--disable-threaded-scrolling",
         "--disable-checker-imaging", "--disable-frame-rate-limit", "--disable-gpu-vsync", "--disable-image-animation-resync",
+        "--disable-site-isolation-trials", "--disable-features=IsolateOrigins,site-per-process",
         "about:blank",
     ]
     let command = std.sys.Command {
@@ -75,7 +82,7 @@ pub fn Browser.open(asked: str, width: u32, height: u32, hosts: [str]) -> Browse
     }
     let options = std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }
     let child = std.sys.spawn_io(command, options) catch { e => fail Fault { msg: "cannot start $program: $e" } }
-    let b = Browser { child: move child, profile, inbox: std.bytes.Bytes.new(), next: 0, session: "", kept: [] }
+    let b = Browser { child: move child, profile, inbox: std.bytes.Bytes.new(), next: 0, asked: [], session: "", other: "", worlds: Map.new(), kept: [] }
     errdefer Browser.close(move b)
     try { b.prepare(width, height)? } catch { Fault { msg } => fail Fault { msg: "$program: $msg${last_words(b.profile)}" } }
     b
@@ -99,6 +106,23 @@ priv fn Browser.prepare(mut b: Browser, width: u32, height: u32) fails { Fault }
     let _ = b.call("Emulation.setDeviceMetricsOverride", "{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":1,\"mobile\":false}")?
 }
 
+/// Turns to the empty tab that pictures are made in, opening it the first time. That puts the page
+/// behind it, where it no longer takes input, so this has to wait until the recording is over.
+pub fn Browser.enter_darkroom(mut b: Browser) fails { Fault } {
+    let page = std.mem.take(mut b.session)
+    if b.other.is_empty() {
+        let target = b.text("Target.createTarget", "{\"url\":\"about:blank\"}", "targetId")?
+        b.session = b.text("Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}", "sessionId")?
+        b.call("Page.enable", "{}")?
+        b.call("Emulation.setDeviceMetricsOverride", "{\"width\":1600,\"height\":1200,\"deviceScaleFactor\":1,\"mobile\":false}")?
+        b.call("Emulation.setDefaultBackgroundColorOverride", "{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":0}}")?
+        let _ = b.ask(DARKROOM)?
+    } else { b.session = std.mem.take(mut b.other) }
+    b.other = page
+}
+
+pub fn Browser.leave_darkroom(mut b: Browser) { std.mem.swap(mut b.session, mut b.other) }
+
 /// Stops the browser and deletes its profile.
 pub fn Browser.close(move b: Browser) needs { std.sys.Fs, std.sys.Process } {
     let Browser { child, profile, .. } = move b
@@ -112,6 +136,7 @@ pub fn Browser.close(move b: Browser) needs { std.sys.Fs, std.sys.Process } {
 /// Sends a command without waiting, so that input can be queued before time moves.
 pub fn Browser.send(mut b: Browser, method: str, params: str) -> u64 fails { Fault } {
     b.next += 1
+    b.asked.push(method.clone())
     let line = std.bytes.Bytes.new()
     line.push_str("{\"id\":${b.next},\"method\":\"$method\",\"params\":$params")
     if !b.session.is_empty() { line.push_str(",\"sessionId\":\"${b.session}\"") }
@@ -151,11 +176,11 @@ priv fn read_head(raw: [u8]) -> (u64, str) fails { std.json.Bad } {
 
 /// Waits for the answer to command `id`.
 pub fn Browser.reply(mut b: Browser, id: u64) -> Vec<u8> fails { Fault } {
-    let .Some(raw) = b.next_match(id, "", PATIENCE)? else { fail Fault { msg: "the browser stopped answering" } }
+    let .Some(raw) = b.next_match(id, "", PATIENCE)? else { fail Fault { msg: "the browser did not answer ${b.asked[id - 1]}" } }
     let refused = try { std.json.Cursor.new(raw).get_field("error")? is .Some(_) } catch { _ => true }
     if refused {
         let why = try { std.json.Cursor.new(raw).field("error")?.str_or("message", "")? } catch { _ => "" }
-        fail Fault { msg: "the browser refused a command: $why" }
+        fail Fault { msg: "the browser refused ${b.asked[id - 1]}: $why" }
     }
     raw
 }
@@ -212,17 +237,54 @@ pub fn Browser.advance(mut b: Browser, ms: f64, wait_for_network: bool) -> bool 
     b.wait("Emulation.virtualTimeBudgetExpired", if wait_for_network { 4_000_000_000 } else { PATIENCE })?
 }
 
+/// How much styling and layout the page has done so far. Nothing on it can have moved or changed
+/// color while this stands still.
+pub fn Browser.effort(mut b: Browser) -> f64 fails { Fault } {
+    let raw = b.call("Performance.getMetrics", "{}")?
+    let sum: f64 = 0.0
+    let _ = try {
+        let list = std.json.Cursor.new(raw).field("result")?.field("metrics")?
+        while list.next_elem()? is .Some(one) {
+            let name = one.str_or("name", "")?
+            if name == "LayoutCount" || name == "RecalcStyleCount" { sum += one.field("value")?.as_f64()? }
+        }
+    }
+    sum
+}
+
+/// Calls `source`, a function, with a node of the page as its `this`, and reads back the text it
+/// returns, or nothing if the node is gone.
+pub fn Browser.ask_node(mut b: Browser, node: u64, source: str, arguments: str) -> str fails { Fault } {
+    let world = b.world()?
+    let raw = try { b.call("DOM.resolveNode", "{\"backendNodeId\":$node,\"executionContextId\":$world}")? } catch { _ => b.call("DOM.resolveNode", "{\"backendNodeId\":$node}") catch { _ => return "" } }
+    let id = try { std.json.Cursor.new(raw).field("result")?.field("object")?.field("objectId")?.as_str()? } catch { _ => return "" }
+    let told = b.call("Runtime.callFunctionOn", "{\"objectId\":${std.json.encode(id)},\"returnByValue\":true,\"arguments\":$arguments,\"functionDeclaration\":${std.json.encode(source)}}")?
+    try { std.json.Cursor.new(told).field("result")?.field("result")?.str_or("value", "")? } catch { _ => "" }
+}
+
 /// Runs `source`, a function expression, in a world the page's own scripts cannot see, and reads
 /// back the text it returns.
 pub fn Browser.ask(mut b: Browser, source: str) -> str fails { Fault } {
+    let rest = ",\"returnByValue\":true,\"awaitPromise\":true,\"expression\":${std.json.encode("($source)()")}}"
+    // A page that has moved on took its world with it.
+    let raw = b.call("Runtime.evaluate", "{\"contextId\":${b.world()?}$rest") catch { _ => {
+        let _ = b.worlds.remove(b.session)
+        b.call("Runtime.evaluate", "{\"contextId\":${b.world()?}$rest")?
+    } }
+    try { std.json.Cursor.new(raw).field("result")?.field("result")?.str_or("value", "")? } catch { _ => "" }
+}
+
+/// The world Cinema's scripts run in, which the page's own cannot see.
+priv fn Browser.world(mut b: Browser) -> u64 fails { Fault } {
+    if b.worlds.lookup(b.session) is .Some(known) { return known }
     let frame = try { std.json.Cursor.new(b.call("Page.getFrameTree", "{}")?).field("result")?.field("frameTree")?.field("frame")?.field("id")?.as_str()? } catch {
         Fault { msg } => fail Fault { msg }
         _ => fail Fault { msg: "the page has no frame" }
     }
-    let world = try { std.json.Cursor.new(b.call("Page.createIsolatedWorld", "{\"frameId\":\"$frame\",\"worldName\":\"cinema\"}")?).field("result")?.field("executionContextId")?.as_u64()? } catch {
+    let made = try { std.json.Cursor.new(b.call("Page.createIsolatedWorld", "{\"frameId\":\"$frame\",\"worldName\":\"cinema\"}")?).field("result")?.field("executionContextId")?.as_u64()? } catch {
         Fault { msg } => fail Fault { msg }
         _ => fail Fault { msg: "the page cannot be inspected" }
     }
-    let raw = b.call("Runtime.evaluate", "{\"contextId\":$world,\"returnByValue\":true,\"awaitPromise\":true,\"expression\":${std.json.encode("($source)()")}}")?
-    try { std.json.Cursor.new(raw).field("result")?.field("result")?.str_or("value", "")? } catch { _ => "" }
+    b.worlds.insert(b.session.clone(), made)
+    made
 }

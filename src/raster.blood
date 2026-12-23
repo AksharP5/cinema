@@ -60,6 +60,24 @@ pub fn Lens.inverse(m: Lens) -> Lens {
     }
 }
 
+/// The lens that puts a rectangle's corners at `q`: x and y, clockwise from the top left.
+pub fn Lens.onto(x0: f64, y0: f64, x1: f64, y1: f64, q: [f64; 8]) -> Lens {
+    // From the unit square first: how far the four corners are from a parallelogram is what bends it.
+    let (sx, sy) = (q[0] - q[2] + q[4] - q[6], q[1] - q[3] + q[5] - q[7])
+    let (ax, ay) = (q[2] - q[4], q[3] - q[5])
+    let (bx, by) = (q[6] - q[4], q[7] - q[5])
+    let det = ax * by - bx * ay
+    let flat = det.abs() < 1e-9 || (sx.abs() < 0.01 && sy.abs() < 0.01)
+    let g = if flat { 0.0 } else { (sx * by - bx * sy) / det }
+    let h = if flat { 0.0 } else { (ax * sy - sx * ay) / det }
+    let unit = Lens {
+        a: q[2] - q[0] + g * q[2], b: q[6] - q[0] + h * q[6], c: q[0]
+        d: q[3] - q[1] + g * q[3], e: q[7] - q[1] + h * q[7], f: q[1]
+        g, h, i: 1.0
+    }
+    unit.after(Lens.scale(1.0 / std.f64.max(x1 - x0, 1e-6), 1.0 / std.f64.max(y1 - y0, 1e-6))).after(Lens.move_by(0.0 - x0, 0.0 - y0))
+}
+
 pub fn Lens.scale(sx: f64, sy: f64) -> Lens { Lens { a: sx, e: sy } }
 pub fn Lens.move_by(x: f64, y: f64) -> Lens { Lens { c: x, f: y } }
 
@@ -213,31 +231,33 @@ priv fn pieces(error: f64) -> u64 { std.num.clamp(error.sqrt().ceil().to_u64(), 
 
 /// Adds a rectangle with its corners rounded by `radius` (top left, then clockwise). `hole` winds
 /// it the other way, which cuts it out of what is already there.
-pub fn round_rect(mut out: svg.PathBuf, x0: f64, y0: f64, x1: f64, y1: f64, radius: [f64; 4], hole: bool) {
+pub fn round_rect(mut out: svg.PathBuf, x0: f64, y0: f64, x1: f64, y1: f64, radius: [f64; 4], hole: bool) { oval_rect(mut out, x0, y0, x1, y1, radius, radius, hole) }
+
+/// The same with corners that may be wider (`r`) than they are tall (`t`).
+pub fn oval_rect(mut out: svg.PathBuf, x0: f64, y0: f64, x1: f64, y1: f64, r: [f64; 4], t: [f64; 4], hole: bool) {
     // How far a curve's handles sit from the corner to draw a quarter circle.
     let k = 0.44771525
-    let r = radius
     if hole {
         out.move_to(x0 + r[0], y0)
-        if r[0] > 0.0 { out.cubic_to(x0 + r[0] * k, y0, x0, y0 + r[0] * k, x0, y0 + r[0]) }
-        out.line_to(x0, y1 - r[3])
-        if r[3] > 0.0 { out.cubic_to(x0, y1 - r[3] * k, x0 + r[3] * k, y1, x0 + r[3], y1) }
+        if r[0] > 0.0 { out.cubic_to(x0 + r[0] * k, y0, x0, y0 + t[0] * k, x0, y0 + t[0]) }
+        out.line_to(x0, y1 - t[3])
+        if r[3] > 0.0 { out.cubic_to(x0, y1 - t[3] * k, x0 + r[3] * k, y1, x0 + r[3], y1) }
         out.line_to(x1 - r[2], y1)
-        if r[2] > 0.0 { out.cubic_to(x1 - r[2] * k, y1, x1, y1 - r[2] * k, x1, y1 - r[2]) }
-        out.line_to(x1, y0 + r[1])
-        if r[1] > 0.0 { out.cubic_to(x1, y0 + r[1] * k, x1 - r[1] * k, y0, x1 - r[1], y0) }
+        if r[2] > 0.0 { out.cubic_to(x1 - r[2] * k, y1, x1, y1 - t[2] * k, x1, y1 - t[2]) }
+        out.line_to(x1, y0 + t[1])
+        if r[1] > 0.0 { out.cubic_to(x1, y0 + t[1] * k, x1 - r[1] * k, y0, x1 - r[1], y0) }
         out.close()
         return
     }
     out.move_to(x0 + r[0], y0)
     out.line_to(x1 - r[1], y0)
-    if r[1] > 0.0 { out.cubic_to(x1 - r[1] * k, y0, x1, y0 + r[1] * k, x1, y0 + r[1]) }
-    out.line_to(x1, y1 - r[2])
-    if r[2] > 0.0 { out.cubic_to(x1, y1 - r[2] * k, x1 - r[2] * k, y1, x1 - r[2], y1) }
+    if r[1] > 0.0 { out.cubic_to(x1 - r[1] * k, y0, x1, y0 + t[1] * k, x1, y0 + t[1]) }
+    out.line_to(x1, y1 - t[2])
+    if r[2] > 0.0 { out.cubic_to(x1, y1 - t[2] * k, x1 - r[2] * k, y1, x1 - r[2], y1) }
     out.line_to(x0 + r[3], y1)
-    if r[3] > 0.0 { out.cubic_to(x0 + r[3] * k, y1, x0, y1 - r[3] * k, x0, y1 - r[3]) }
-    out.line_to(x0, y0 + r[0])
-    if r[0] > 0.0 { out.cubic_to(x0, y0 + r[0] * k, x0 + r[0] * k, y0, x0 + r[0], y0) }
+    if r[3] > 0.0 { out.cubic_to(x0 + r[3] * k, y1, x0, y1 - t[3] * k, x0, y1 - t[3]) }
+    out.line_to(x0, y0 + t[0])
+    if r[0] > 0.0 { out.cubic_to(x0, y0 + t[0] * k, x0 + r[0] * k, y0, x0 + r[0], y0) }
     out.close()
 }
 
@@ -308,7 +328,7 @@ priv fn span(mut px: [u32], color: u32) {
     }
 }
 
-priv fn Paint.at(p: Paint, x: u64, y: u64) -> u32 {
+pub fn Paint.color_at(p: Paint, x: u64, y: u64) -> u32 {
     match p {
         .Solid(color) => color
         .Ramp { ramp, x: dx, y: dy, from, back } => {
@@ -368,7 +388,7 @@ pub fn Canvas.fill(mut c: Canvas, mut m: Mask, paint: Paint, curve: [u8], clip: 
                 let cover = level(sum, m.even_odd, curve)
                 if cover == 0 { continue }
                 if clip.soft.len() > 0 { cover = (cover * clip.soft[at + i].to_u32() + 127) / 255 }
-                let color = solid ?? paint.at(i, row)
+                let color = solid ?? paint.color_at(i, row)
                 c.px[at + i] = over(c.px[at + i], if cover == 255 { color } else { fade(color, cover) })
             }
             x = from + m.block
@@ -403,7 +423,7 @@ priv fn Canvas.run(mut c: Canvas, at: u64, start: u64, stop: u64, row: u64, cove
     for i in from..to {
         let k = if clip.soft.len() > 0 { (cover * clip.soft[at + i].to_u32() + 127) / 255 } else { cover }
         if k == 0 { continue }
-        c.px[at + i] = over(c.px[at + i], fade(paint.at(i, row), k))
+        c.px[at + i] = over(c.px[at + i], fade(paint.color_at(i, row), k))
     }
 }
 

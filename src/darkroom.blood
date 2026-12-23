@@ -1,0 +1,137 @@
+/// The darkroom: a second, empty tab of the same browser. What Cinema cannot draw from numbers, such
+/// as a cone gradient, a native checkbox or an emoji, is laid out there on its own and photographed on
+/// a see-through background. The picture then belongs to its layer like any other part of it.
+namespace cinema
+
+/// How many pixels a print has for each CSS pixel, and a sort for each pixel of its letters.
+priv const PRINT_SCALE: u32 = 3
+priv const SORT_SCALE: u32 = 4
+
+/// A picture that stands for some words in one style. Lengths are in ems, from the start of the
+/// words on their baseline.
+@derive(std.Json)
+pub struct Cast {
+    pub family: str
+    pub weight: u32 = 400
+    pub italic: bool = false
+    pub text: str
+    pub image: str
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub advance: f32
+}
+
+/// Asks the page for the markup of everything `read_scene` could not describe, and gives the layers
+/// the pictures it will become.
+pub fn Recorder.seat_sitters(mut r: Recorder, mut scene: Scene) fails { Fault } {
+    let files: Vec<str> = []
+    for s in move std.mem.take(mut r.naming.sitters) {
+        let html = r.browser.ask_node(s.node, SITTING, "[{\"value\":\"${s.face}\"},{\"value\":${s.w}},{\"value\":${s.h}}]")?
+        files.push(if html.is_empty() { "" } else { r.naming.print(html, s.w, s.h) })
+    }
+    if files.is_empty() { return }
+    for l in mut scene.layers {
+        if l.print.starts_with("?") { l.print = files.get(std.num.parse_u64(l.print[1..]) ?? 0) ?? "" }
+    }
+}
+
+/// Swaps every address in the markup for the data itself, since the darkroom cannot load anything.
+pub fn Recorder.inlined(mut r: Recorder, html: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let out = ""
+    let at: u64 = 0
+    while (try html.find_from("url(", at)).ok() is .Some(found) {
+        let from = found + 4
+        let close = html.find_from(")", from) ?? break
+        let quote = if html[from..].starts_with("&quot;") { "&quot;" } else if html[from..].starts_with("'") { "'" } else { "" }
+        let url = html[from + quote.len()..std.num.max(close.saturating_sub(quote.len()), from + quote.len())].clone().replace("&amp;", "&")
+        out.push(html[at..from])
+        at = close
+        if url.starts_with("data:") || url.starts_with("#") || url.is_empty() {
+            out.push(html[from..close])
+            continue
+        }
+        let bytes = r.resource(url)?
+        out.push("$quote${data_url(bytes)}$quote")
+    }
+    out.push(html[at..])
+    out
+}
+
+priv fn data_url(bytes: [u8]) -> str {
+    let head = std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 400)])
+    let kind = if head.contains("<svg") { "image/svg+xml" } else if bytes.len() > 3 && bytes[1..4].eq(b"PNG") { "image/png" } else if head.starts_with("GIF8") { "image/gif" } else if bytes.len() > 12 && bytes[8..12].eq(b"WEBP") { "image/webp" } else if bytes.len() > 12 && bytes[4..8].eq(b"ftyp") { "image/avif" } else { "image/jpeg" }
+    "data:$kind;base64,${std.enc.base64_str(bytes, .Standard)}"
+}
+
+/// Photographs a stretch of the tab in front, `scale` pixels to one of its own.
+pub fn Recorder.shoot(mut r: Recorder, w: f64, h: f64, scale: u32) -> Vec<u8> fails { Fault } {
+    let raw = r.browser.call("Page.captureScreenshot", "{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,\"width\":$w,\"height\":$h,\"scale\":$scale}}")?
+    try { std.enc.base64_decode_vec(std.json.Cursor.new(raw).field("result")?.field("data")?.as_str_raw()?, .Standard)? } catch { _ => fail Fault { msg: "the browser returned no picture" } }
+}
+
+/// The name of the larger copy of a print.
+pub fn enlarged(file: str) -> str { file.replace(".png", "@${PRINT_SCALE}x.png") }
+
+/// Makes every print asked for so far, once at its own size and once enlarged.
+pub fn Recorder.develop(mut r: Recorder) needs { std.sys.Fs } fails { Fault } {
+    for one in move std.mem.take(mut r.naming.negatives) {
+        let html = r.inlined(one.html)?
+        r.browser.enter_darkroom()?
+        let _ = r.browser.ask(DEVELOP.replace("%", std.json.encode(html)))?
+        // A control under the pointer looks different, and one held down different again.
+        let hot = if html.contains("data-hot=\"2\"") { "mousePressed" } else if html.contains("data-hot=\"1\"") { "mouseMoved" } else { "" }
+        if !hot.is_empty() {
+            let at = "\"x\":${one.w / 2},\"y\":${one.h / 2}"
+            let _ = r.browser.call("Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",$at}")?
+            if hot == "mousePressed" { let _ = r.browser.call("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"button\":\"left\",\"clickCount\":1,$at}")? }
+            let _ = r.browser.ask(SETTLE)?
+        }
+        let small = r.shoot(one.w.to_f64(), one.h.to_f64(), 1)?
+        let large = r.shoot(one.w.to_f64(), one.h.to_f64(), PRINT_SCALE)?
+        if hot == "mousePressed" { let _ = r.browser.call("Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"button\":\"left\",\"x\":1590,\"y\":1190}")? }
+        if !hot.is_empty() { let _ = r.browser.call("Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":1590,\"y\":1190}")? }
+        r.browser.leave_darkroom()
+        write_file("${r.dir}/${one.file}", small)?
+        write_file("${r.dir}/${enlarged(one.file)}", large)?
+    }
+}
+
+/// Makes a picture of every stretch of text the take's own fonts cannot set.
+pub fn Recorder.cast_sorts(mut r: Recorder) needs { std.sys.Fs } fails { Fault } {
+    let words = load_fonts(r.take)?.wanted(r.take)
+    if words.is_empty() { return }
+    let styles = r.take.styles()
+    // The page's own web fonts have to be there too.
+    let faces = ""
+    for s in r.sheets {
+        if !(for (style, _) in words { if styles[style.to_u64()].family.contains(s.family) { break true } } else { false }) { continue }
+        let bytes = r.resource(s.src)?
+        faces.push("@font-face{font-family:'${s.family}';font-weight:${s.light} ${s.heavy};font-style:${if s.italic { "italic" } else { "normal" }};src:url(data:font/woff2;base64,${std.enc.base64_str(bytes, .Standard)})}")
+    }
+    r.browser.enter_darkroom()?
+    let _ = r.browser.ask("() => { const e = document.createElement('style'); e.textContent = ${std.json.encode(faces)}; document.head.append(e); return '' }")?
+    for (style, text) in words {
+        let s = styles[style.to_u64()]
+        let size = s.size.to_f64()
+        let room = (size * 0.5).ceil()
+        let safe = text.replace("&", "&amp;").replace("<", "&lt;")
+        let html = "<div style=\"position:absolute;left:${room}px;top:${room}px;white-space:pre;unicode-bidi:plaintext;color:#000;font:${if s.italic { "italic" } else { "normal" }} ${s.weight} ${size}px ${s.family.replace("\"", "'")}\"><span data-word>$safe</span><span data-base style=\"display:inline-block;width:0;height:0\"></span></div>"
+        let told = r.browser.ask(DEVELOP.replace("%", std.json.encode(html)))?
+        let (x, w, bottom, base) = try {
+            let c = std.json.Cursor.new(told)
+            (c.index(0)?.as_f64()?, c.index(2)?.as_f64()?, c.index(1)?.as_f64()? + c.index(3)?.as_f64()?, c.index(4)?.as_f64()?)
+        } catch { _ => continue }
+        let wide = (x + w + room).ceil()
+        let tall = (bottom + room).ceil()
+        let file = "prints/word-${r.take.casts.len()}.png"
+        let bytes = r.shoot(wide, tall, SORT_SCALE)?
+        write_file("${r.dir}/$file", bytes)?
+        r.take.casts.push(Cast {
+            family: s.family.clone(), weight: s.weight, italic: s.italic, text: text.clone(), image: file
+            x: (0.0 - x) / size, y: (0.0 - base) / size, w: wide / size, h: tall / size, advance: (w / size).to_f32()
+        })
+    }
+    r.browser.leave_darkroom()
+}

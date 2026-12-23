@@ -23,8 +23,9 @@ pub struct Shadow {
 @derive(Copy)
 pub struct Stop { pub at: f32, pub color: Color }
 
-/// A linear gradient; `angle` is in CSS degrees, where 180 runs top to bottom.
-pub struct Gradient { pub angle: f32, pub stops: Vec<Stop> }
+/// A linear gradient; `angle` is in CSS degrees, where 180 runs top to bottom. With `corner` it runs
+/// toward the corner in that direction, whatever the shape of the box.
+pub struct Gradient { pub angle: f32, pub corner: bool, pub stops: Vec<Stop> }
 
 pub struct Style {
     pub color: Color = Color { r: 0, g: 0, b: 0, a: 255 }
@@ -42,6 +43,8 @@ pub struct Style {
     pub border_color: [Color; 4] = [Color {}, Color {}, Color {}, Color {}]
     /// Corner radii from the top left, clockwise. A negative radius is a percentage of the box.
     pub radius: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    /// How tall they are, which is not always how wide.
+    pub tall: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     pub shadows: Vec<Shadow> = []
     pub opacity: f32 = 1.0
     pub clips: bool = false
@@ -49,29 +52,40 @@ pub struct Style {
     /// Space between a picture's box and the picture, and how the picture fits what is left.
     pub padding: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     pub fit: str = "fill"
+    /// Where it sits when it does not fill the box: a share of the room left over, plus a length.
+    pub spot: [f32; 2] = [0.5, 0.5]
+    pub nudge: [f32; 2] = [0.0, 0.0]
+    /// The ring around a focused box: how thick, how far out, and its color.
+    pub ring: f32 = 0.0
+    pub ring_gap: f32 = 0.0
+    pub ring_color: Color = Color {}
+    /// The line under or through text. A negative number leaves the choice to the font.
+    pub line_color: Option<Color> = .None
+    pub line_thick: f32 = -1.0
+    pub line_gap: f32 = -1.0
+    /// Effects on the layer and everything in it, and on whatever is behind it.
+    pub filters: Vec<Filter> = []
+    pub glass: Vec<Filter> = []
+    pub cut: str = ""
+    pub mask: Option<Gradient> = .None
+    pub blend: str = ""
 }
 
-/// The properties a take records. Everything the painter draws comes from these.
-pub const PROPERTIES: [str; 28] = [
-    "color", "font-family", "font-weight", "font-style", "font-size", "letter-spacing", "text-decoration-line",
-    "background-color", "background-image",
-    "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
-    "border-top-style", "border-right-style", "border-bottom-style", "border-left-style",
-    "border-top-color", "border-right-color", "border-bottom-color", "border-left-color",
-    "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius",
-    "box-shadow", "opacity", "overflow-x",
+/// The properties a take records, with what each computes to when nobody set it, which a take leaves
+/// out. Everything the painter draws comes from these. The first `WORDS` belong to text.
+pub const PROPERTIES: [(str, str); 40] = [
+    ("color", ""), ("font-family", ""), ("font-weight", "400"), ("font-style", "normal"), ("font-size", ""), ("letter-spacing", "normal")
+    ("text-decoration-line", "none"), ("text-decoration-color", ""), ("text-decoration-thickness", "auto"), ("text-underline-offset", "auto")
+    ("background-color", "rgba(0, 0, 0, 0)"), ("background-image", "none")
+    ("border-top-width", "0px"), ("border-right-width", "0px"), ("border-bottom-width", "0px"), ("border-left-width", "0px")
+    ("border-top-style", "none"), ("border-right-style", "none"), ("border-bottom-style", "none"), ("border-left-style", "none")
+    ("border-top-color", ""), ("border-right-color", ""), ("border-bottom-color", ""), ("border-left-color", "")
+    ("border-top-left-radius", "0px"), ("border-top-right-radius", "0px"), ("border-bottom-right-radius", "0px"), ("border-bottom-left-radius", "0px")
+    ("box-shadow", "none"), ("opacity", "1"), ("overflow-x", "visible")
+    ("outline-style", "none"), ("outline-width", ""), ("outline-color", ""), ("outline-offset", "0px")
+    ("filter", "none"), ("backdrop-filter", "none"), ("clip-path", "none"), ("mask-image", "none"), ("mix-blend-mode", "normal"),
 ]
-
-/// What `PROPERTIES[i]` computes to when nobody set it. A take leaves these out.
-pub const INITIAL: [str; 28] = [
-    "", "", "400", "normal", "", "normal", "none",
-    "rgba(0, 0, 0, 0)", "none",
-    "0px", "0px", "0px", "0px",
-    "none", "none", "none", "none",
-    "", "", "", "",
-    "0px", "0px", "0px", "0px",
-    "none", "1", "visible",
-]
+pub const WORDS: u64 = 10
 
 priv fn from_bits(v: u32) -> Color {
     Color { r: (v >> 24).to_u8(), g: (v >> 16).to_u8(), b: (v >> 8).to_u8(), a: v.to_u8() }
@@ -130,10 +144,10 @@ pub fn parse_number(text: str) -> f32 {
     (std.num.parse_f64(text[..end]) ?? 0.0).to_f32()
 }
 
-priv fn parse_radius(text: str) -> f32 {
-    // Elliptical corners report two lengths; the first is used for both.
-    let first = text.split(" ")[0].clone()
-    if first.ends_with("%") { 0.0 - parse_number(first) } else { parse_number(first) }
+/// How wide and how tall a corner is. One length stands for both.
+priv fn parse_radius(text: str) -> (f32, f32) {
+    let v: Vec<f32> = [if one.ends_with("%") { 0.0 - parse_number(one) } else { parse_number(one) } for one in text.split(" ")]
+    (v[0], v.get(1) ?? v[0])
 }
 
 /// Splits on `by` wherever it is outside parentheses.
@@ -181,39 +195,46 @@ pub fn parse_shadows(text: str) -> Vec<Shadow> {
     out
 }
 
-/// Reads `linear-gradient(...)`. Other images answer `.None` and are not drawn.
+/// Reads one `linear-gradient(...)`. Every other image answers `.None`, and so does a gradient this
+/// cannot reproduce exactly: with stops in pixels, or mixed in another color space.
 pub fn parse_gradient(text: str) -> Option<Gradient> {
-    if !text.starts_with("linear-gradient(") { return .None }
+    if !text.starts_with("linear-gradient(") || split_top(text, ',').len() != 1 { return .None }
     let parts = split_top(text[16..text.len() - 1], ',')
+    if parts[0].starts_with("in ") || parts[0].contains(" in ") { return .None }
     let angle: f32 = 180.0
+    let corner = false
     let first: u64 = 0
     if parts[0].ends_with("deg") {
         angle = parse_number(parts[0])
         first = 1
     } else if parts[0].starts_with("to ") {
-        angle = match parts[0] {
-            "to top" => 0.0
-            "to right" => 90.0
-            "to left" => 270.0
-            "to top right" => 45.0
-            "to bottom right" => 135.0
-            "to bottom left" => 225.0
-            "to top left" => 315.0
-            _ => 180.0
-        }
+        let (up, right, left) = (parts[0].contains("top"), parts[0].contains("right"), parts[0].contains("left"))
+        corner = (up || parts[0].contains("bottom")) && (right || left)
+        angle = if corner { if right { if up { 45.0 } else { 135.0 } } else if up { 315.0 } else { 225.0 } } else if up { 0.0 } else if right { 90.0 } else if left { 270.0 } else { 180.0 }
         first = 1
     }
     let stops: Vec<Stop> = []
+    let placed: Vec<bool> = []
     let count = parts.len() - first
+    if count < 2 { return .None }
     for i in 0..count {
         let words = split_top(parts[first + i], ' ')
         let c = parse_color(words[0])?
-        let at = if words.len() > 1 && words[1].ends_with("%") { parse_number(words[1]) / 100.0 } else {
-            i.to_f32() / std.num.max(count - 1, 1).to_f32()
-        }
+        if words.len() > 2 || (words.len() == 2 && !words[1].ends_with("%")) { return .None }
+        let at = if words.len() > 1 { parse_number(words[1]) / 100.0 } else if i + 1 == count { 1.0f32 } else { 0.0f32 }
+        // A stop cannot come before the one in front of it.
+        if i > 0 { at = std.f32.max(at, stops[i - 1].at) }
+        placed.push(words.len() > 1 || i == 0 || i + 1 == count)
         stops.push(Stop { at, color: c })
     }
-    .Some(Gradient { angle, stops: move stops })
+    // Stops without a place share the room between their neighbors.
+    let from: u64 = 0
+    for i in 1..count {
+        if !placed[i] { continue }
+        for k in from + 1..i { stops[k].at = stops[from].at + (stops[i].at - stops[from].at) * (k - from).to_f32() / (i - from).to_f32() }
+        from = i
+    }
+    .Some(Gradient { angle, corner, stops: move stops })
 }
 
 /// How much a computed `matrix(...)` enlarges its box, or `.None` if it also turns or skews it.
@@ -248,10 +269,33 @@ pub fn Style.set(mut s: Style, name: str, value: str) {
         "overflow-x" => s.clips = value != "visible"
         "text-align" => s.justified = value == "justify"
         "object-fit" => s.fit = value.clone()
+        "object-position" => {
+            let parts = split_top(value, ' ')
+            for i in 0..std.num.min(parts.len(), 2) {
+                if parts[i].ends_with("%") { s.spot[i] = parse_number(parts[i]) / 100.0 }
+                if parts[i].ends_with("px") {
+                    s.spot[i] = 0.0
+                    s.nudge[i] = parse_number(parts[i])
+                }
+            }
+        }
+        "outline-width" => s.ring = parse_number(value)
+        "outline-offset" => s.ring_gap = parse_number(value)
+        "outline-color" => s.ring_color = parse_color(value) ?? s.ring_color
+        "text-decoration-color" => s.line_color = parse_color(value)
+        "text-decoration-thickness" => if value.ends_with("px") { s.line_thick = parse_number(value) }
+        "text-underline-offset" => if value.ends_with("px") { s.line_gap = parse_number(value) }
+        "filter" => s.filters = parse_filters(value) ?? []
+        "backdrop-filter" => s.glass = parse_filters(value) ?? []
+        "clip-path" => s.cut = value.clone()
+        "mask-image" => s.mask = parse_gradient(value)
+        "mix-blend-mode" => s.blend = value.clone()
         _ => {
             for i in 0..4u64 {
                 if name == CORNERS[i] {
-                    s.radius[i] = parse_radius(value)
+                    let (wide, tall) = parse_radius(value)
+                    s.radius[i] = wide
+                    s.tall[i] = tall
                     return
                 }
             }
@@ -266,9 +310,14 @@ pub fn Style.set(mut s: Style, name: str, value: str) {
     }
 }
 
+/// Whether the layer and everything in it is painted apart first and laid down as one.
+pub fn Style.is_group(s: Style) -> bool {
+    s.opacity < 1.0 || s.filters.len() > 0 || !s.cut.is_empty() || (s.mask is .Some(_)) || !s.blend.is_empty()
+}
+
 /// Whether the box itself puts anything on screen.
 pub fn Style.paints(s: Style) -> bool {
-    if s.fill.a > 0 || (s.gradient is .Some(_)) || s.shadows.len() > 0 { return true }
+    if s.fill.a > 0 || (s.gradient is .Some(_)) || s.shadows.len() > 0 || s.glass.len() > 0 || (s.ring > 0.0 && s.ring_color.a > 0) { return true }
     for i in 0..4u64 {
         if s.border[i] > 0.0 && s.border_color[i].a > 0 { return true }
     }

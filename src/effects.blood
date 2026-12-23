@@ -1,0 +1,413 @@
+/// Effects that apply to a finished picture instead of a shape: CSS filters, blend modes, and clip
+/// paths. A group is painted on a canvas of its own first, then goes through these.
+namespace cinema
+
+pub enum Filter {
+    Blur { radius: f32 }
+    /// Rows for red, green, blue and alpha; each weighs those four and adds a constant.
+    Colors { m: [f32; 20] }
+    Drop { shadow: Shadow }
+}
+
+priv fn scaled(r: f32, g: f32, b: f32, plus: f32) -> [f32; 20] {
+    [r, 0.0, 0.0, 0.0, plus, 0.0, g, 0.0, 0.0, plus, 0.0, 0.0, b, 0.0, plus, 0.0, 0.0, 0.0, 1.0, 0.0]
+}
+
+priv fn rows(m: [f32; 9]) -> [f32; 20] {
+    [m[0], m[1], m[2], 0.0, 0.0, m[3], m[4], m[5], 0.0, 0.0, m[6], m[7], m[8], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+}
+
+/// Reads a `filter` list, or `.None` if one of them, such as an SVG filter, cannot be reproduced.
+pub fn parse_filters(text: str) -> Option<Vec<Filter>> {
+    let out: Vec<Filter> = []
+    if text == "none" || text.is_empty() { return .Some(out) }
+    for part in split_top(text, ' ') {
+        if part.is_empty() { continue }
+        let open = part.find("(") ?? return .None
+        let inside = part[open + 1..part.len() - 1].clone()
+        let v = parse_number(inside)
+        if inside.ends_with("%") { v /= 100.0 }
+        out.push(match part[..open] {
+            "blur" => .Blur(v)
+            "brightness" => .Colors(scaled(v, v, v, 0.0))
+            "contrast" => .Colors(scaled(v, v, v, 0.5 - v * 0.5))
+            "invert" => .Colors(scaled(1.0 - 2.0 * v, 1.0 - 2.0 * v, 1.0 - 2.0 * v, v))
+            "opacity" => {
+                let m = scaled(1.0, 1.0, 1.0, 0.0)
+                m[18] = v
+                .Colors(m)
+            }
+            "grayscale" => {
+                let k = 1.0 - std.f32.min(v, 1.0)
+                .Colors(rows([
+                    0.2126 + 0.7874 * k, 0.7152 - 0.7152 * k, 0.0722 - 0.0722 * k
+                    0.2126 - 0.2126 * k, 0.7152 + 0.2848 * k, 0.0722 - 0.0722 * k
+                    0.2126 - 0.2126 * k, 0.7152 - 0.7152 * k, 0.0722 + 0.9278 * k,
+                ]))
+            }
+            "sepia" => {
+                let k = 1.0 - std.f32.min(v, 1.0)
+                .Colors(rows([
+                    0.393 + 0.607 * k, 0.769 - 0.769 * k, 0.189 - 0.189 * k
+                    0.349 - 0.349 * k, 0.686 + 0.314 * k, 0.168 - 0.168 * k
+                    0.272 - 0.272 * k, 0.534 - 0.534 * k, 0.131 + 0.869 * k,
+                ]))
+            }
+            "saturate" => .Colors(rows([
+                0.213 + 0.787 * v, 0.715 - 0.715 * v, 0.072 - 0.072 * v
+                0.213 - 0.213 * v, 0.715 + 0.285 * v, 0.072 - 0.072 * v
+                0.213 - 0.213 * v, 0.715 - 0.715 * v, 0.072 + 0.928 * v,
+            ]))
+            "hue-rotate" => {
+                let turn = v * std.f32.PI / 180.0
+                let (s, c) = (turn.sin(), turn.cos())
+                .Colors(rows([
+                    0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928
+                    0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283
+                    0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072,
+                ]))
+            }
+            "drop-shadow" => {
+                let list = parse_shadows(inside)
+                .Drop(list.pop() catch { _ => return .None })
+            }
+            _ => return .None
+        })
+    }
+    .Some(out)
+}
+
+/// A rectangle of a canvas, as whole pixels.
+@derive(Copy)
+pub struct Patch { pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64 }
+
+/// The smallest patch holding every painted pixel.
+pub fn Canvas.painted(c: Canvas) -> Patch {
+    let p = Patch { x0: c.w, y0: c.h, x1: 0, y1: 0 }
+    for y in 0..c.h {
+        let row: [u32] = c.px[y * c.w..(y + 1) * c.w]
+        let first: u64 = 0
+        while first < c.w && row[first] == 0 { first += 1 }
+        if first == c.w { continue }
+        let last = c.w - 1
+        while row[last] == 0 { last -= 1 }
+        p.x0 = std.num.min(p.x0, first)
+        p.x1 = std.num.max(p.x1, last + 1)
+        p.y0 = std.num.min(p.y0, y)
+        p.y1 = y + 1
+    }
+    p
+}
+
+pub fn Patch.is_empty(p: Patch) -> bool { p.x0 >= p.x1 || p.y0 >= p.y1 }
+
+pub fn Patch.grown(p: Patch, by: u64, c: Canvas) -> Patch {
+    Patch { x0: p.x0.saturating_sub(by), y0: p.y0.saturating_sub(by), x1: std.num.min(p.x1 + by, c.w), y1: std.num.min(p.y1 + by, c.h) }
+}
+
+pub fn Canvas.cut_out(c: Canvas, p: Patch) -> Canvas {
+    let out = Canvas.new(p.x1 - p.x0, p.y1 - p.y0)
+    for y in 0..out.h { for x in 0..out.w { out.px[y * out.w + x] = c.px[(p.y0 + y) * c.w + p.x0 + x] } }
+    out
+}
+
+/// The weights of a blur from its middle outwards.
+priv fn bell(sigma: f64) -> Vec<f32> {
+    let reach = (sigma * 3.0).ceil().to_u64() + 1
+    let k: Vec<f32> = [(-0.5 * (i.to_f64() / sigma) * (i.to_f64() / sigma)).exp().to_f32() for i in 0..reach]
+    let sum = k[0]
+    for i in 1..reach { sum += k[i] * 2.0 }
+    for i in 0..reach { k[i] = k[i] / sum }
+    k
+}
+
+/// Averages every pixel with its neighbors along rows, turning the picture on its side, so that
+/// doing it twice blurs both ways. `mirror` reflects the picture at its edges; otherwise there is
+/// nothing beyond them.
+priv fn Canvas.smear(c: Canvas, k: [f32], mirror: bool) -> Canvas {
+    let out = Canvas.new(c.h, c.w)
+    let reach = k.len() - 1
+    // One row, with room on both sides, four channels to a pixel.
+    let row: Vec<simd<f32, 4>> = Vec.filled(c.w + reach * 2, std.simd.f32x4.splat(0.0))
+    for y in 0..c.h {
+        let empty = true
+        for i in 0..row.len() {
+            let x = i.to_i64() - reach.to_i64()
+            let last = c.w.to_i64() - 1
+            if mirror {
+                while x < 0 || x > last {
+                    if last == 0 { x = 0 } else if x < 0 { x = 0 - x } else { x = 2 * last - x }
+                }
+            }
+            let px = if x < 0 || x > last { 0u32 } else { c.px[y * c.w + x.to_u64()] }
+            if px != 0 { empty = false }
+            row[i] = std.simd.f32x4.from_array([(px & 255).to_f32(), ((px >> 8) & 255).to_f32(), ((px >> 16) & 255).to_f32(), (px >> 24).to_f32()])
+        }
+        if empty { continue }
+        for x in 0..c.w {
+            let at = x + reach
+            let sum = row[at] * std.simd.f32x4.splat(k[0])
+            for i in 1..k.len() { sum = sum + (row[at - i] + row[at + i]) * std.simd.f32x4.splat(k[i]) }
+            let v = std.simd.f32x4.to_array(sum + std.simd.f32x4.splat(0.5))
+            out.px[x * out.w + y] = v[0].to_u32() | v[1].to_u32() << 8 | v[2].to_u32() << 16 | v[3].to_u32() << 24
+        }
+    }
+    out
+}
+
+/// Half the size each way, for blurs so wide that nobody can tell.
+priv fn Canvas.halved(c: Canvas) -> Canvas {
+    let out = Canvas.new((c.w + 1) / 2, (c.h + 1) / 2)
+    for y in 0..out.h {
+        for x in 0..out.w {
+            let x1 = std.num.min(x * 2 + 1, c.w - 1)
+            let y1 = std.num.min(y * 2 + 1, c.h - 1)
+            let sum: [u32; 4] = [2, 2, 2, 2]
+            for px in [c.px[y * 2 * c.w + x * 2], c.px[y * 2 * c.w + x1], c.px[y1 * c.w + x * 2], c.px[y1 * c.w + x1]] {
+                for k in 0..4u64 { sum[k] += (px >> (k * 8).to_u32()) & 255 }
+            }
+            out.px[y * out.w + x] = sum[0] / 4 | (sum[1] / 4) << 8 | (sum[2] / 4) << 16 | (sum[3] / 4) << 24
+        }
+    }
+    out
+}
+
+pub fn Canvas.blurred(c: Canvas, sigma: f64, mirror: bool) -> Canvas {
+    if sigma < 0.05 { return Canvas { w: c.w, h: c.h, px: c.px.clone() } }
+    if sigma < 6.0 || c.w < 8 || c.h < 8 {
+        let k = bell(sigma)
+        return c.smear(k, mirror).smear(k, mirror)
+    }
+    // Halving already spreads each pixel a little, which the blur itself then leaves out.
+    let small = c.halved().blurred((sigma * sigma - 0.25).sqrt() / 2.0, mirror)
+    let out = Canvas.new(c.w, c.h)
+    for y in 0..c.h { for x in 0..c.w { out.px[y * c.w + x] = small.sample(x.to_f64() / 2.0 - 0.25, y.to_f64() / 2.0 - 0.25) } }
+    out
+}
+
+@inline
+priv fn byte(v: f32) -> u32 { (std.f32.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+priv fn Canvas.recolor(mut c: Canvas, m: [f32; 20]) {
+    let last: (u32, u32) = (0, 0)
+    for i in 0..c.px.len() {
+        let px = c.px[i]
+        if px == 0 { continue }
+        if px == last.0 {
+            c.px[i] = last.1
+            continue
+        }
+        let a = (px >> 24).to_f32() / 255.0
+        let k = 1.0 / (255.0 * a)
+        let (r, g, b) = ((px & 255).to_f32() * k, ((px >> 8) & 255).to_f32() * k, ((px >> 16) & 255).to_f32() * k)
+        let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for n in 0..4u64 { v[n] = std.f32.clamp(m[n * 5] * r + m[n * 5 + 1] * g + m[n * 5 + 2] * b + m[n * 5 + 3] * a + m[n * 5 + 4], 0.0, 1.0) }
+        c.px[i] = byte(v[0] * v[3]) | byte(v[1] * v[3]) << 8 | byte(v[2] * v[3]) << 16 | byte(v[3]) << 24
+        last = (px, c.px[i])
+    }
+}
+
+/// How far a list of filters spreads a picture, in pixels. `grow` is how many make a CSS pixel.
+pub fn filter_reach(list: [Filter], grow: f64) -> u64 {
+    let out: f64 = 0.0
+    for f in list {
+        match f {
+            .Blur(r) => out += r.to_f64() * 3.0
+            .Colors(_) => ()
+            .Drop(s) => out += s.blur.to_f64() * 3.0 + std.f64.max(s.x.to_f64().abs(), s.y.to_f64().abs())
+        }
+    }
+    (out * grow).ceil().to_u64() + 2
+}
+
+/// Runs a picture through filters. `mirror` is for what lies behind glass.
+pub fn Canvas.filtered(move c: Canvas, list: [Filter], grow: f64, mirror: bool) -> Canvas {
+    let c = c
+    for f in list {
+        match f {
+            .Blur(r) => c = c.blurred(r.to_f64() * grow, mirror)
+            .Colors(m) => c.recolor(m)
+            .Drop(s) => {
+                let soft = c.blurred(s.blur.to_f64() * grow, false)
+                let color = premultiply(s.color, 1.0)
+                let (dx, dy) = ((s.x.to_f64() * grow + 0.5).floor().to_i64(), (s.y.to_f64() * grow + 0.5).floor().to_i64())
+                for y in 0..c.h {
+                    let from = y.to_i64() - dy
+                    if from < 0 || from >= c.h.to_i64() { continue }
+                    for x in 0..c.w {
+                        let at = x.to_i64() - dx
+                        if at < 0 || at >= c.w.to_i64() { continue }
+                        let under = fade(color, soft.px[from.to_u64() * c.w + at.to_u64()] >> 24)
+                        if under != 0 { c.px[y * c.w + x] = over(under, c.px[y * c.w + x]) }
+                    }
+                }
+            }
+        }
+    }
+    move c
+}
+
+/// What two colors make in a blend mode, channel by channel. `b` is behind, `s` in front.
+priv fn mixed(mode: str, b: f32, s: f32) -> f32 {
+    match mode {
+        "multiply" => b * s
+        "screen" => b + s - b * s
+        "overlay" => mixed("hard-light", s, b)
+        "darken" => std.f32.min(b, s)
+        "lighten" => std.f32.max(b, s)
+        "color-dodge" => if b == 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { std.f32.min(1.0, b / (1.0 - s)) }
+        "color-burn" => if b >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - std.f32.min(1.0, (1.0 - b) / s) }
+        "hard-light" => if s <= 0.5 { b * 2.0 * s } else { mixed("screen", b, 2.0 * s - 1.0) }
+        "soft-light" => {
+            if s <= 0.5 { return b - (1.0 - 2.0 * s) * b * (1.0 - b) }
+            let d = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() }
+            b + (2.0 * s - 1.0) * (d - b)
+        }
+        "difference" => (b - s).abs()
+        "exclusion" => b + s - 2.0 * b * s
+        _ => s
+    }
+}
+
+priv fn light(c: [f32; 3]) -> f32 { 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
+
+/// `c` with another brightness, pulled back into range without changing its hue.
+priv fn lit(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - light(c)
+    let out: [f32; 3] = [c[0] + d, c[1] + d, c[2] + d]
+    let lo = std.f32.min(out[0], std.f32.min(out[1], out[2]))
+    let hi = std.f32.max(out[0], std.f32.max(out[1], out[2]))
+    for i in 0..3u64 {
+        if lo < 0.0 { out[i] = l + (out[i] - l) * l / (l - lo) }
+        if hi > 1.0 { out[i] = l + (out[i] - l) * (1.0 - l) / (hi - l) }
+    }
+    out
+}
+
+priv fn spread_of(c: [f32; 3]) -> f32 { std.f32.max(c[0], std.f32.max(c[1], c[2])) - std.f32.min(c[0], std.f32.min(c[1], c[2])) }
+
+priv fn saturated(c: [f32; 3], s: f32) -> [f32; 3] {
+    let lo = std.f32.min(c[0], std.f32.min(c[1], c[2]))
+    let k = spread_of(c)
+    if k <= 0.0 { return [0.0, 0.0, 0.0] }
+    [(c[0] - lo) * s / k, (c[1] - lo) * s / k, (c[2] - lo) * s / k]
+}
+
+/// Lays `top` over `under` in a CSS blend mode. Both are premultiplied.
+pub fn blend_over(mode: str, under: u32, top: u32) -> u32 {
+    let sa = (top >> 24).to_f32() / 255.0
+    let ba = (under >> 24).to_f32() / 255.0
+    if sa == 0.0 { return under }
+    if ba == 0.0 { return top }
+    let s: [f32; 3] = [0.0, 0.0, 0.0]
+    let b: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 {
+        s[i] = ((top >> (i * 8).to_u32()) & 255).to_f32() / 255.0 / sa
+        b[i] = ((under >> (i * 8).to_u32()) & 255).to_f32() / 255.0 / ba
+    }
+    if mode == "plus-lighter" {
+        let out: u32 = 0
+        for i in 0..4u32 { out = out | std.num.min(((top >> (i * 8)) & 255) + ((under >> (i * 8)) & 255), 255) << (i * 8) }
+        return out
+    }
+    let c: [f32; 3] = match mode {
+        "hue" => lit(saturated(s, spread_of(b)), light(b))
+        "saturation" => lit(saturated(b, spread_of(s)), light(b))
+        "color" => lit(s, light(b))
+        "luminosity" => lit(b, light(s))
+        _ => [mixed(mode, b[0], s[0]), mixed(mode, b[1], s[1]), mixed(mode, b[2], s[2])]
+    }
+    let out = byte(sa + ba - sa * ba) << 24
+    for i in 0..3u64 { out = out | byte(sa * (1.0 - ba) * s[i] + sa * ba * c[i] + (1.0 - sa) * ba * b[i]) << (i * 8).to_u32() }
+    out
+}
+
+/// Reads a `clip-path` for a box, or `.None` for a kind that cannot be reproduced. `grow` is how
+/// many pixels make a CSS pixel.
+pub fn clip_shape(text: str, b: Box, grow: f64) -> Option<svg.PathBuf> {
+    let open = text.find("(") ?? return .None
+    let close = text.rfind(")") ?? return .None
+    // A box named after the shape, such as `padding-box`, moves it.
+    let rest = text[close + 1..].trim()
+    if !rest.is_empty() && rest != "border-box" { return .None }
+    let (w, h) = (b.x1 - b.x0, b.y1 - b.y0)
+    let out = svg.path_buf_new(16)
+    let inside = text[open + 1..close].clone()
+    match text[..open] {
+        "polygon" => {
+            let points = split_top(inside, ',')
+            let started = false
+            for one in points {
+                let v = [x.clone() for x in split_top(one, ' ') if !x.is_empty()]
+                if v.len() != 2 { continue }
+                let x = b.x0 + length(v[0], w, grow)?
+                let y = b.y0 + length(v[1], h, grow)?
+                if started { out.line_to(x, y) } else { out.move_to(x, y) }
+                started = true
+            }
+            out.close()
+        }
+        "circle" | "ellipse" => {
+            let (size, place) = if (try inside.find("at ")).ok() is .Some(i) { (inside[..i].trim(), inside[i + 3..].trim()) } else { (inside.trim(), "50% 50%") }
+            let at = [x.clone() for x in split_top(place, ' ') if !x.is_empty()]
+            if at.len() != 2 { return .None }
+            let cx = length(at[0], w, grow)?
+            let cy = length(at[1], h, grow)?
+            let r = [x.clone() for x in split_top(size, ' ') if !x.is_empty()]
+            let round = text.starts_with("circle")
+            let near = (std.f64.min(cx, w - cx), std.f64.min(cy, h - cy))
+            let rx = radius_of(r.get(0) ?? "closest-side", if round { ((w * w + h * h) / 2.0).sqrt() } else { w }, if round { (std.f64.min(near.0, near.1), std.f64.max(std.f64.max(cx, w - cx), std.f64.max(cy, h - cy))) } else { (near.0, std.f64.max(cx, w - cx)) }, grow)?
+            let ry = if round { rx } else { radius_of(r.get(1) ?? "closest-side", h, (near.1, std.f64.max(cy, h - cy)), grow)? }
+            svg.build_ellipse_path(mut out, b.x0 + cx, b.y0 + cy, rx, ry)
+        }
+        "inset" => {
+            let cut = inside.find(" round ") ?? inside.len()
+            let sides = inside[..cut].clone()
+            let round = if cut < inside.len() { inside[cut + 7..].clone() } else { "0px" }
+            let v = [x.clone() for x in split_top(sides, ' ') if !x.is_empty()]
+            let r = [x.clone() for x in split_top(round, ' ') if !x.is_empty()]
+            if v.is_empty() || r.is_empty() || round.contains("/") { return .None }
+            let side: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            let corner: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            for i in 0..4u64 {
+                side[i] = length(v[four(i, v.len())], if i % 2 == 0 { h } else { w }, grow)?
+                corner[i] = length(r[four(i, r.len())], w, grow)?
+            }
+            round_rect(mut out, b.x0 + side[3], b.y0 + side[0], b.x1 - side[1], b.y1 - side[2], corner, false)
+        }
+        "path" => {
+            let from = inside.find("\"") ?? return .None
+            let d = inside[from + 1..inside.len() - 1].clone()
+            let raw = svg.path_buf_new(16)
+            svg.parse_path_d(d, svg.Span { start: 0, end: d.len() }, mut raw)
+            return .Some(placed(raw, svg.tf_mul(svg.tf_translate(b.x0, b.y0), svg.tf_scale(grow, grow))))
+        }
+        _ => return .None
+    }
+    .Some(out)
+}
+
+/// Which of a CSS shorthand's one to four values side `i` takes.
+priv fn four(i: u64, count: u64) -> u64 { if i < count { i } else if i == 3 && count > 1 { 1 } else { 0 } }
+
+priv fn length(text: str, whole: f64, grow: f64) -> Option<f64> {
+    if text.starts_with("calc(") {
+        // Browsers reduce every mix to `calc(50% + 10px)`.
+        let sum: f64 = 0.0
+        let sign: f64 = 1.0
+        let inside = text[5..text.len() - 1].clone()
+        for word in inside.split(" ") {
+            if word == "+" { sign = 1.0 } else if word == "-" { sign = -1.0 } else { sum += sign * length(word, whole, grow)? }
+        }
+        return .Some(sum)
+    }
+    if text.ends_with("%") { return .Some(parse_number(text).to_f64() / 100.0 * whole) }
+    if text.ends_with("px") || text == "0" { return .Some(parse_number(text).to_f64() * grow) }
+    .None
+}
+
+priv fn radius_of(text: str, whole: f64, sides: (f64, f64), grow: f64) -> Option<f64> {
+    if text == "closest-side" { return .Some(sides.0) }
+    if text == "farthest-side" { return .Some(sides.1) }
+    length(text, whole, grow)
+}
