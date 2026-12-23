@@ -103,7 +103,8 @@ pub fn behind(scene: Scene, styles: [Style], i: u64) -> Color {
 }
 
 /// How high each layer is stacked. A surface is one level above the highest thing it covers. Words
-/// and icons float just above the surface they are on, so that they still read as part of it.
+/// and icons float just above the surface they are on, so that they still read as part of it. A
+/// highlight stays with the words it is on.
 pub fn levels(scene: Scene, styles: [Style]) -> Vec<f64> {
     let sheet = sheets(scene, styles)
     let out: Vec<f64> = Vec.with_capacity(scene.layers.len())
@@ -115,7 +116,7 @@ pub fn levels(scene: Scene, styles: [Style]) -> Vec<f64> {
             if out[j] <= top || l.x >= u.x + u.w || u.x >= l.x + l.w || l.y >= u.y + u.h || u.y >= l.y + l.h { continue }
             if u.lines.is_empty() || !sheet[i] { top = out[j] }
         }
-        out.push(if i == 0 { 0.0 } else if sheet[i] { top.floor() + 1.0 } else { top + 0.06 })
+        out.push(if i == 0 { 0.0 } else if sheet[i] { top.floor() + 1.0 } else if l.id.contains("/selection") { top } else { top + 0.06 })
     }
     out
 }
