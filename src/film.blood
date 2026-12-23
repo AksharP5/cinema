@@ -259,14 +259,14 @@ pub fn Film.plan(film: Film, take: Take, styles: [Style]) -> Vec<Shot> fails { F
     for (number, command) in film.script {
         match command {
             .Play { to, speed } => {
-                let stop = moment(take, to) ?? fail Fault { msg: "line $number: the take has no mark called `$to`" }
+                let stop = moment(take, to) ?? fail no_mark(take, number, to)
                 if stop < now { fail Fault { msg: "line $number: `$to` has already passed; `jump` can go back" } }
                 let ms = (stop - now) / speed
                 reels.push((clock, ms, now, stop))
                 clock += ms
                 now = stop
             }
-            .Jump(to) => now = moment(take, to) ?? fail Fault { msg: "line $number: the take has no mark called `$to`" }
+            .Jump(to) => now = moment(take, to) ?? fail no_mark(take, number, to)
             .Hold(ms) => {
                 reels.push((clock, ms, now, now))
                 clock += ms
@@ -280,7 +280,7 @@ pub fn Film.plan(film: Film, take: Take, styles: [Style]) -> Vec<Shot> fails { F
                 if change.spread is .None { pose.spread /= seat.scale }
                 if !aim.is_empty() {
                     let scene = take.scenes[take.frames[take.at(now.to_u64())].scene.to_u64()]
-                    let at = scene.find(aim) ?? fail Fault { msg: "line $number: nothing on screen at this point is called `$aim`" }
+                    let at = scene.find(aim) ?? fail Fault { msg: "line $number: nothing on screen at ${now.to_u64()} ms is called `$aim`; `cinema layers --at ${now.to_u64()}` lists what is" }
                     let l = scene.layers[at]
                     pose.x = (l.x + l.w / 2.0).to_f64() * seat.scale + seat.x - film.width.to_f64() / 2.0
                     pose.y = (l.y + l.h / 2.0).to_f64() * seat.scale + seat.y - film.height.to_f64() / 2.0
@@ -307,14 +307,14 @@ pub fn Film.plan(film: Film, take: Take, styles: [Style]) -> Vec<Shot> fails { F
                 end = std.f64.max(end, clock + over)
             }
             .Lift { layer, by, over } => {
-                if !(for s in take.scenes { if s.find(layer) is .Some(_) { break true } } else { false }) { fail Fault { msg: "line $number: the take has no layer called `$layer`" } }
+                if !(for s in take.scenes { if s.find(layer) is .Some(_) { break true } } else { false }) { fail Fault { msg: "line $number: the take has no layer called `$layer`; `cinema layers` lists them" } }
                 lifts.push((clock, layer.clone(), by * seat.scale, over))
                 end = std.f64.max(end, clock + over)
             }
             .Theme { name, value, over, asked } => {
                 let known: Option<Color> = for t in take.tokens { if t.name == name { break parse_color(t.value) } } else { .None }
                 let .Some(from) = known else {
-                    if asked { fail Fault { msg: "line $number: the page has no color variable called `$name`" } }
+                    if asked { fail Fault { msg: "line $number: the page has no color variable called `$name`; it has ${std.text.join([t.name.clone() for t in take.tokens], ", ")}" } }
                     continue
                 }
                 // Where it is by now: something it is made from may already have changed.
@@ -324,7 +324,7 @@ pub fn Film.plan(film: Film, take: Take, styles: [Style]) -> Vec<Shot> fails { F
                 end = std.f64.max(end, clock + over)
             }
             .Text { layer, text, over } => {
-                let id = text_layer(take, layer) ?? fail Fault { msg: "line $number: the take has no text in a layer called `$layer`" }
+                let id = text_layer(take, layer) ?? fail Fault { msg: "line $number: the take has no text in a layer called `$layer`; `cinema layers --all` lists them" }
                 said.push(Said { layer: id, text: text.clone(), at: clock, over })
             }
             .Names(on) => names.push((clock, on))
@@ -440,6 +440,11 @@ pub fn Film.plan(film: Film, take: Take, styles: [Style]) -> Vec<Shot> fails { F
         out.push(move shot)
     }
     out
+}
+
+priv fn no_mark(take: Take, line: u64, name: str) -> Fault {
+    let marks: Vec<str> = [e.target.clone() for e in take.events if e.kind == "mark"]
+    Fault { msg: "line $line: the take has no mark called `$name`${if marks.is_empty() { "" } else { "; it has ${std.text.join(marks, ", ")}" }}" }
 }
 
 /// What the film has made of each variable it names, at `t`.

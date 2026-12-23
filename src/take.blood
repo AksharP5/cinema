@@ -29,6 +29,8 @@ pub struct Layer {
     pub scale: f32 = 1.0
     pub style: u32
     @std.Json(omit_empty: true) pub lines: Vec<TextLine> = []
+    /// The width that text on several lines broke at.
+    @std.Json(omit_empty: true) pub room: Option<f32> = .None
     /// Inline SVG markup, in its own coordinates.
     @std.Json(omit_empty: true) pub svg: str = ""
     /// An image file inside the take.

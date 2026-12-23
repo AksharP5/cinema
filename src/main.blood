@@ -1,4 +1,5 @@
-/// The `cinema` command.
+/// The `cinema` command. It exits with 0 when all went well, 1 when something failed, 2 when the
+/// command line makes no sense, and 3 when a check found more difference than `--max` allows.
 namespace cinema
 
 pub const VERSION: str = "0.1.0"
@@ -9,8 +10,8 @@ pub enum Cinema {
     Capture {
         @cli.Command(positional: true, help: "An .html file, or an address on this machine")
         page: str,
-        @cli.Command(short: "s", value_name: "FILE", help: "What to do on the page")
-        steps: str,
+        @cli.Command(short: "s", value_name: "FILE", help: "What to do on the page; without it, one second of it as it opens")
+        steps: Option<str>,
         @cli.Command(short: "o", value_name: "DIR", help: "Folder for the take")
         out: str,
         @cli.Command(value_name: "WxH", default: "1440x900", help: "Window size")
@@ -23,6 +24,8 @@ pub enum Cinema {
         allow_host: Vec<str>,
         @cli.Command(value_name: "PATH", help: "Chromium or Chrome to use")
         browser: Option<str>,
+        @cli.Command(help: "Print the result as JSON")
+        json: bool,
     },
     @cli.Command(help: "List what is on screen at one moment of a take")
     Layers {
@@ -32,6 +35,8 @@ pub enum Cinema {
         at: str,
         @cli.Command(help: "Include parts the page did not name")
         all: bool,
+        @cli.Command(help: "Print the result as JSON")
+        json: bool,
     },
     @cli.Command(help: "Paint one moment of a take or film")
     Still {
@@ -48,6 +53,8 @@ pub enum Cinema {
         source: str,
         @cli.Command(short: "o", value_name: "PATH", help: "A .mp4, .webm or .gif, or a folder for PNGs")
         out: str,
+        @cli.Command(help: "Print the result as JSON")
+        json: bool,
     },
     @cli.Command(help: "Measure a replay against the browser's own pixels")
     Check {
@@ -57,6 +64,8 @@ pub enum Cinema {
         out: Option<str>,
         @cli.Command(value_name: "PERCENT", help: "Fail if more than this share of pixels is visibly different")
         max: Option<f64>,
+        @cli.Command(help: "Print the result as JSON")
+        json: bool,
     },
     @cli.Command(help: "Write a take as shared scene JSON")
     Export {
@@ -75,7 +84,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
     let command = try { cli.try_parse_env_as<Cinema>("cinema", "Record a page as layers. Replay it, edit it, film it.")? } catch { u => return cli.report(u) }
     try {
         provide { std.tasks.PoolTasks } { run(command)? }
-        0
     } catch {
         Fault { msg } => {
             std.sys.Stdio.eprintln("cinema: $msg")
@@ -85,6 +93,30 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
 }
 
 priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$text\n") }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CaptureResult { take: str, duration_ms: u64, frames: u64, scenes: u64, took_ms: u64, notes: Vec<str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LayersResult { t_ms: u64, focus: str, marks: Vec<str>, layers: Vec<Element> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RenderResult { out: str, duration_ms: u64, frames: u64, took_ms: u64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CheckResult { frames: u64, mean_difference: f64, visibly_different: f64, worst: f64, worst_ms: u64, layers: Vec<str> }
+
+/// Where `-o` points. A flag right after it is a path left out.
+priv fn target(out: str) -> str fails { Fault } {
+    if out.starts_with("-") { fail Fault { msg: "`-o` needs a path, and `$out` looks like a flag" } }
+    out.clone()
+}
+
+priv fn milliseconds(since: u64) -> u64 { std.num.max((std.perf.now_ns() - since) / 1_000_000, 1) }
 
 priv fn seconds(ms: u64) -> str { "${ms / 1000}.${(ms % 1000) / 100} s" }
 
@@ -119,29 +151,46 @@ priv fn plain_font() -> str needs { std.sys.Process } fails { Fault } {
 priv fn time_of(take: Take, at: str) -> u64 fails { Fault } {
     if at == "end" { return take.duration }
     if take.mark(at) is .Some(t) { return t }
-    std.num.parse_u64(at) catch { _ => fail Fault { msg: "`$at` is neither a mark nor a time in ms" } }
+    let marks = marks_of(take)
+    std.num.parse_u64(at) catch { _ => fail Fault { msg: "`$at` is neither a mark nor a time in ms${if marks.is_empty() { "" } else { "; the marks are ${std.text.join(marks, ", ")}" }}" } }
 }
 
-priv fn run(command: Cinema) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Fault } {
+/// Answers with the exit code.
+priv fn run(command: Cinema) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Fault } {
     match command {
-        .Capture { page, steps, out, size, fps, reference, allow_host, browser } => {
-            let text = std.sys.Fs.read_text(steps) catch { _ => fail Fault { msg: "cannot read $steps" } }
-            let list = try { read_steps(text)? } catch { Fault { msg } => fail Fault { msg: "$steps: $msg" } }
+        .Capture { page, steps, out, size, fps, reference, allow_host, browser, json } => {
+            let list: Vec<Step> = [.Wait(1000.0)]
+            if steps is .Some(file) {
+                let text = std.sys.Fs.read_text(file) catch { _ => fail Fault { msg: "cannot read $file" } }
+                list = try { read_steps(text)? } catch { Fault { msg } => fail Fault { msg: "$file: $msg" } }
+            }
             let (width, height) = size_of(Line { number: 1, words: ["--size", size.clone()] }) catch { _ => fail Fault { msg: "`$size` should be a size like 1440x900, with even sides" } }
             if fps == 0 || fps > 240 { fail Fault { msg: "--fps takes a number from 1 to 240" } }
             let started = std.perf.now_ns()
             let options = CaptureOptions { width, height, fps, browser: (browser ?? "").clone(), hosts: allow_host.clone(), reference }
-            let take = capture(page_address(page, allow_host)?, list, out, options) { _ => () }?
-            say("$out  ${seconds(take.duration)}, ${take.frames.len()} frames, ${take.scenes.len()} of them different, recorded in ${seconds((std.perf.now_ns() - started) / 1_000_000)}")
+            let take = capture(page_address(page, allow_host)?, list, target(out)?, options) { _ => () }?
+            let ms = milliseconds(started)
+            if json {
+                say(std.json.encode(CaptureResult { take: out.clone(), duration_ms: take.duration, frames: take.frames.len(), scenes: take.scenes.len(), took_ms: ms, notes: take.gaps.clone() }))
+                return 0
+            }
+            say("$out  ${seconds(take.duration)}, ${take.frames.len()} frames, ${take.scenes.len()} of them different, recorded in ${seconds(ms)}")
             for g in take.gaps { say("  note: $g") }
+            if steps is .None { say("  next: say what happens on the page in a steps file, or see what was recorded with `cinema layers $out`") }
         }
-        .Layers { take: path, at, all } => {
+        .Layers { take: path, at, all, json } => {
             let (_, take) = open(path)?
             let f = take.frames[take.at(time_of(take, at)?)]
+            let list = elements(take.scenes[f.scene.to_u64()], all)
+            if json {
+                say(std.json.encode(LayersResult { t_ms: f.t, focus: f.focus.clone(), marks: marks_of(take), layers: move list }))
+                return 0
+            }
             say("${f.t} ms${if f.focus.is_empty() { "" } else { ", focus on ${f.focus}" }}, back to front")
-            for e in elements(take.scenes[f.scene.to_u64()], all) {
+            for e in list {
                 say("  ${pad(e.id, 24)} ${pad("${nearest(e.x)},${nearest(e.y)}", 11)} ${pad("${nearest(e.w)}x${nearest(e.h)}", 11)} ${e.text}".trim_end())
             }
+            if list.len() < 2 && !all { say("  The page named nothing else. `--all` lists every part; an `id` or a `data-layer` attribute in the page gives one a name.") }
         }
         .Still { source, at, out } => {
             let (film, take) = open(source)?
@@ -155,9 +204,9 @@ priv fn run(command: Cinema) needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
             let photos = load_photos(take, one)?
             let p = Painter.new(film.width.to_u64(), film.height.to_u64())
             p.shot(assets, take, styles, film, one[0], photos)
-            write_file(out, p.canvas.png()?)?
+            write_file(target(out)?, p.canvas.png()?)?
         }
-        .Render { source, out } => {
+        .Render { source, out, json } => {
             let (film, take) = open(source)?
             dress(mut take, film)
             let assets = load_assets(take)?
@@ -165,25 +214,34 @@ priv fn run(command: Cinema) needs { std.sys.Env, std.sys.Fs, std.sys.Process, s
             let shots = film.plan(take, styles)?
             let photos = load_photos(take, shots)?
             let started = std.perf.now_ns()
-            save_film(assets, take, styles, film, shots, photos, out)?
-            let ms = std.num.max((std.perf.now_ns() - started) / 1_000_000, 1)
+            save_film(assets, take, styles, film, shots, photos, target(out)?)?
+            let ms = milliseconds(started)
+            if json {
+                say(std.json.encode(RenderResult { out: out.clone(), duration_ms: shots.len() * 1000 / film.fps.to_u64(), frames: shots.len(), took_ms: ms }))
+                return 0
+            }
             say("$out  ${seconds(shots.len() * 1000 / film.fps.to_u64())}, ${shots.len()} frames in ${seconds(ms)} (${shots.len() * 1000 / ms} per second)")
         }
-        .Check { take: path, out, max } => {
+        .Check { take: path, out, max, json } => {
             let take = load_take(path)?
             let assets = load_assets(take)?
             let styles = take.styles()
             let marks = check_take(take, assets, styles)?
-            let off = report(take, marks)
-            if out is .Some(file) { save_worst(take, assets, styles, marks, file)? }
-            if max is .Some(limit) && off > limit { fail Fault { msg: "${round(off)}% of pixels are visibly different, and --max allows $limit%" } }
+            let result = summary(take, marks)
+            if json { say(std.json.encode(result)) } else { result.print() }
+            if out is .Some(file) { save_worst(take, assets, styles, marks, target(file)?)? }
+            if max is .Some(limit) && result.visibly_different > limit {
+                std.sys.Stdio.eprintln("cinema: ${result.visibly_different}% of pixels are visibly different, and --max allows $limit%")
+                return 3
+            }
         }
         .Export { take: path, out, all } => {
             let take = load_take(path)?
-            write_file(out, std.bytes.of_str(export_json(take, all)))?
+            write_file(target(out)?, std.bytes.of_str(export_json(take, all)))?
         }
         .Version => say("cinema $VERSION")
     }
+    0
 }
 
 priv fn nearest(v: f32) -> i64 { (v + 0.5).floor().to_i64() }
@@ -205,8 +263,8 @@ priv fn save_worst(take: Take, assets: Assets, styles: [Style], marks: [Mark], f
     write_file(file, side_by_side(p.canvas, decode_picture(data, name)?).png()?)?
 }
 
-/// Prints the result and returns the share of pixels that are visibly different, in percent.
-priv fn report(take: Take, marks: [Mark]) -> f64 needs { std.sys.Stdio } {
+/// Adds up the marks of every frame. Shares are in percent.
+priv fn summary(take: Take, marks: [Mark]) -> CheckResult {
     let error: f64 = 0.0
     let off: u64 = 0
     let worst: u64 = 0
@@ -222,15 +280,22 @@ priv fn report(take: Take, marks: [Mark]) -> f64 needs { std.sys.Stdio } {
     }
     let area = (take.width * take.height).to_f64()
     let n = marks.len().to_f64()
-    let share = off.to_f64() / n / area * 100.0
-    say("${marks.len()} different frames compared")
-    say("  mean difference     ${round(error / n / 255.0 * 100.0)}% of full scale")
-    say("  visibly different   ${round(share)}% of pixels")
-    say("  worst frame         ${round(marks[worst].off.to_f64() / area * 100.0)}% of pixels, at ${marks[worst].t} ms")
     let all: Vec<(str, u64)> = [(id.clone(), v) for (id, v) in blame.entries()]
     all.sort_by { a, b => b.1.cmp(a.1) }
-    if all.len() > 0 { say("  most of it in       ${std.text.join([all[i].0.clone() for i in 0..std.num.min(all.len(), 4)], ", ")}") }
-    share
+    CheckResult {
+        frames: marks.len(), mean_difference: round(error / n / 255.0 * 100.0), visibly_different: round(off.to_f64() / n / area * 100.0)
+        worst: round(marks[worst].off.to_f64() / area * 100.0), worst_ms: marks[worst].t, layers: [all[i].0.clone() for i in 0..std.num.min(all.len(), 4)]
+    }
 }
+
+priv fn CheckResult.print(c: CheckResult) needs { std.sys.Stdio } {
+    say("${c.frames} different frames compared")
+    say("  mean difference     ${c.mean_difference}% of full scale")
+    say("  visibly different   ${c.visibly_different}% of pixels")
+    say("  worst frame         ${c.worst}% of pixels, at ${c.worst_ms} ms")
+    if c.layers.len() > 0 { say("  most of it in       ${std.text.join(c.layers, ", ")}") }
+}
+
+priv fn marks_of(take: Take) -> Vec<str> { [e.target.clone() for e in take.events if e.kind == "mark"] }
 
 priv fn round(v: f64) -> f64 { (v * 1000.0 + 0.5).floor() / 1000.0 }

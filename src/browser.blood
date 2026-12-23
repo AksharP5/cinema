@@ -28,8 +28,9 @@ priv const PATIENCE: u64 = 30_000_000_000
 
 /// Moves the pipe Blood gives a child (stdin and stdout) to the descriptors Chromium's
 /// `--remote-debugging-pipe` reads and writes. A pipe, unlike a debugging port, is not
-/// reachable by other programs.
-priv const LAUNCH: str = "export FONTCONFIG_FILE=\"$$1/fonts.conf\"; log=\"$$1/log\"; shift; exec \"$$0\" \"$$@\" 3<&0 4>&1 0</dev/null 1>/dev/null 2>\"$$log\""
+/// reachable by other programs. When Cinema is stopped halfway the browser goes with it, and the
+/// loop left waiting for that deletes the profile.
+priv const LAUNCH: str = "(trap '' INT TERM HUP; while kill -0 $$$$ 2>/dev/null; do sleep 1; done; rm -rf \"$$1\") </dev/null >/dev/null 2>&1 & export FONTCONFIG_FILE=\"$$1/fonts.conf\"; log=\"$$1/log\"; shift; exec \"$$0\" \"$$@\" 3<&0 4>&1 0</dev/null 1>/dev/null 2>\"$$log\""
 
 /// Turns off font hinting, which bends letters to fit one machine's pixels. Chromium has no switch
 /// for it on Linux, so this goes in front of the system's font settings.

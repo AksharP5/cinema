@@ -1,0 +1,60 @@
+/// Putting new words where the page had others.
+namespace cinema
+
+/// How wide `text` is, in CSS pixels.
+priv fn Assets.measure(a: Assets, face: u64, s: Style, grow: f32, text: str) -> f32 {
+    let run = a.run(face, text, s.spacing == 0.0)
+    (run.width * s.size + s.spacing * run.glyphs.len().to_f32()) * grow
+}
+
+/// Which part of a layer's text stays put when its length changes: 0 for the left edge, 0.5 for the
+/// middle and 1 for the right.
+priv fn anchor(scene: Scene, s: Style, layer: u64, x: f32, w: f32) -> f32 {
+    if s.align > 0.0 { return s.align }
+    // Flexbox and grid center text without saying so on the text itself. A box that fits its text
+    // exactly says nothing either way, so the one around it decides.
+    let up = scene.layers[layer].parent.clone()
+    for _ in 0..scene.layers.len() {
+        let at = scene.find(up) ?? break
+        let l = scene.layers[at]
+        let (left, right) = (x - l.x, l.x + l.w - x - w)
+        if (left - right).abs() > 1.5 { break }
+        if left > 1.5 { return 0.5 }
+        up = l.parent.clone()
+    }
+    0.0
+}
+
+/// Replaces the text of a layer, keeping its alignment. Text that ran over several lines breaks
+/// again at the width it had.
+pub fn Scene.reword(mut scene: Scene, a: Assets, styles: [Style], layer: u64, text: str) {
+    let l = scene.layers[layer].clone()
+    if l.lines.is_empty() { return }
+    let s = styles[l.style.to_u64()]
+    let wide: f32 = 0.0
+    let left = l.lines[0].x
+    for line in l.lines {
+        wide = std.f32.max(wide, line.w)
+        left = std.f32.min(left, line.x)
+    }
+    let room = std.f32.max(l.room ?? wide, wide)
+    let rows: Vec<str> = [text.clone()]
+    let face = a.face(s)
+    if l.lines.len() > 1 && face is .Some(f) {
+        rows = [""]
+        for word in text.split(" ") {
+            let last = rows.len() - 1
+            let longer = if rows[last].is_empty() { word.clone() } else { "${rows[last]} $word" }
+            if rows[last].is_empty() || a.measure(f, s, l.scale, longer) <= room + 0.5 { rows[last] = longer } else { rows.push(word.clone()) }
+        }
+    }
+    let hold = anchor(scene, s, layer, left, wide)
+    let step = if l.lines.len() > 1 { l.lines[1].y - l.lines[0].y } else { 0.0 }
+    let out: Vec<TextLine> = []
+    for i in 0..rows.len() {
+        let w = if face is .Some(f) { a.measure(f, s, l.scale, rows[i]) } else { 0.0f32 }
+        let y = if i < l.lines.len() { l.lines[i].y } else { l.lines[0].y + step * i.to_f32() }
+        out.push(TextLine { x: left + (wide - w) * hold, y, w: 0.0, h: l.lines[0].h, text: rows[i].clone() })
+    }
+    scene.layers[layer].lines = move out
+}

@@ -243,6 +243,20 @@ pub fn utf16_length(text: str) -> u64 {
 /// The name given to a node, if it has been seen.
 pub fn Naming.name_of(n: Naming, node: u64) -> Option<str> { n.names.lookup(node) }
 
+/// The width the block around a node gives its lines, before any transform.
+priv fn Reader.room_for(r: Reader, node: u64, of_node: Map<u64, u64>) -> f32 {
+    let up = r.page.nodes.parent_index[node]
+    while up >= 0 {
+        let item = of_node.lookup(up.to_u64()) ?? return 0.0
+        up = r.page.nodes.parent_index[up.to_u64()]
+        if r.style(item, DISPLAY) == "inline" { continue }
+        let inside = r.page.layout.bounds[item][2].to_f32()
+        for k in [13u64, 15, CONTENT + 1, CONTENT + 3] { inside -= parse_number(r.style(item, k).to_owned()) }
+        return inside
+    }
+    0.0
+}
+
 /// Knows what everything is called and remembers nothing else.
 pub fn Naming.names_only(n: Naming) -> Naming { Naming { names: n.names.clone() } }
 
@@ -752,7 +766,7 @@ priv fn read_page(mut report: Snapshot, which: u64, place: Place, form: Form, tu
             } else { n.gap(mut take, "the page embedded in `$id` could not be read, so it is left blank") }
         }
         let drawn = false
-        if is_text && r.style(item, TEXT_ALIGN) == "justify" { rules.push(Rule { p: "text-align", v: "justify" }) }
+        if is_text && !is_among(["start", "left", "-webkit-auto"], r.style(item, TEXT_ALIGN).to_owned()) { rules.push(Rule { p: "text-align", v: r.style(item, TEXT_ALIGN).to_owned() }) }
         if is_text && lines.contains(item) && !hidden {
             let whole = r.string(r.page.layout.text[item]).to_owned()
             let rows = lines.get(item) ?? []
@@ -805,6 +819,7 @@ priv fn read_page(mut report: Snapshot, which: u64, place: Place, form: Form, tu
             }
             if layer.lines.len() > 0 {
                 n.want_font(rules, layer.lines, key)
+                if layer.lines.len() > 1 { layer.room = .Some(r.room_for(node, of_node) * layer.scale) }
                 if plane is .Some(m) && real is .Some(_) {
                     let first = layer.lines[0]
                     let (x0, y0, x1, y1) = (first.x, first.y, first.x + first.w, first.y + first.h)

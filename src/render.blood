@@ -40,7 +40,7 @@ pub fn Painter.shot(mut p: Painter, a: Assets, take: Take, recorded: [Style], fi
     p.canvas.clear(ground)
     let frame = take.frames[shot.frame]
     let scene = Scene { layers: take.scenes[frame.scene.to_u64()].layers.clone() }
-    for one in shot.words { if scene.find(one.layer) is .Some(i) { reword(mut scene.layers[i], one.text) } }
+    for one in shot.words { if scene.find(one.layer) is .Some(i) { scene.reword(a, styles, i, one.text) } }
 
     let sheet = sheets(scene, styles)
     let looks: Vec<Look> = Vec.with_capacity(scene.layers.len())
@@ -70,15 +70,6 @@ pub fn Painter.shot(mut p: Painter, a: Assets, take: Take, recorded: [Style], fi
     if shot.names > 0.0 { p.names(a, scene, seat, looks, shot.names) }
     if shot.pointer_fade > 0.0 { p.pointer(shot, seat, shot.pose.lens(shot.touch, w, h)) }
     if shot.caption_fade > 0.0 { p.caption(a, film, shot) }
-}
-
-/// Puts new text in a layer. Text that was centered in its box stays centered.
-priv fn reword(mut l: Layer, text: str) {
-    if l.lines.is_empty() { return }
-    let first = l.lines[0].clone()
-    first.text = text.clone()
-    first.w = 0.0
-    l.lines = [move first]
 }
 
 /// Outlines every surface the page named, with its name.

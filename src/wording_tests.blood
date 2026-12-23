@@ -1,0 +1,25 @@
+namespace cinema
+
+/// A label on a button in a row, whose text starts at `x`.
+priv fn labelled(x: f32, align: str) -> (Scene, Vec<Style>) {
+    let take = Take { width: 400, height: 100, sheets: [[], [Rule { p: "text-align", v: align.clone() }]] }
+    let scene = Scene { layers: [
+        Layer { id: "row", x: 0.0, y: 0.0, w: 400.0, h: 40.0, style: 0 }
+        Layer { id: "button", parent: "row", x: 100.0, y: 0.0, w: 100.0, h: 40.0, style: 0 }
+        // Flexbox wraps the text in a box of exactly its size.
+        Layer { id: "button/span", parent: "button", x, y: 10.0, w: 40.0, h: 20.0, style: 0 }
+        Layer { id: "label", parent: "button/span", x, y: 10.0, w: 40.0, h: 20.0, style: 1, lines: [TextLine { x, y: 10.0, w: 40.0, h: 20.0, text: "Save" }] }
+    ] }
+    (move scene, take.styles())
+}
+
+test "new words are set from where the old ones were held" {
+    // Without a font the new words have no width, so they stand where they are held.
+    let cases: [(f32, str, f32); 4] = [(130.0, "start", 150.0), (110.0, "start", 110.0), (110.0, "right", 150.0), (110.0, "center", 130.0)]
+    for (x, align, want) in cases {
+        let (scene, styles) = labelled(x, align)
+        scene.reword(Assets { fonts: [], faces: [], pictures: Map.new() }, styles, 3, "Save all")
+        assert scene.layers[3].lines.len() == 1 && scene.layers[3].lines[0].text == "Save all"
+        assert scene.layers[3].lines[0].x == want
+    }
+}

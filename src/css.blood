@@ -49,6 +49,8 @@ pub struct Style {
     pub opacity: f32 = 1.0
     pub clips: bool = false
     pub justified: bool = false
+    /// Where lines shorter than their box sit in it: 0 is left, 0.5 the middle, 1 right.
+    pub align: f32 = 0.0
     /// Space between a picture's box and the picture, and how the picture fits what is left.
     pub padding: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     pub fit: str = "fill"
@@ -311,7 +313,10 @@ pub fn Style.set(mut s: Style, name: str, value: str) {
         "box-shadow" => s.shadows = parse_shadows(value)
         "opacity" => s.opacity = parse_number(value)
         "overflow-x" => s.clips = value != "visible"
-        "text-align" => s.justified = value == "justify"
+        "text-align" => {
+            s.justified = value == "justify"
+            s.align = if value.contains("center") { 0.5 } else if value.contains("right") || value == "end" { 1.0 } else { 0.0 }
+        }
         "object-fit" => s.fit = value.clone()
         "object-position" => {
             let parts = split_top(value, ' ')
