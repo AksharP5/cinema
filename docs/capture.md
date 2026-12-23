@@ -64,6 +64,6 @@ Everything else the page shows is in the take, including text that is only brief
 
 ## How the browser is kept apart
 
-Each recording starts Chromium with an empty profile in a temporary folder and deletes it at the end. Cinema talks to it over a pipe, not a network port, so no other program can connect. Host names other than this machine don't resolve inside it.
+Each recording starts Chromium with an empty profile in a temporary folder and deletes it at the end. If you interrupt a recording, a `cinema-*` folder stays behind in `/tmp`, and you can delete it. Cinema talks to it over a pipe, not a network port, so no other program can connect. Host names other than this machine don't resolve inside it.
 
 A page you record still runs its own code. Record apps you trust, as you would open them in a browser.
