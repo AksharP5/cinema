@@ -209,6 +209,31 @@ pub const TOKENS: str = "() => {
   return JSON.stringify(out)
 }"
 
+/// Gives the page one animation frame for each frame of the recording. The browser keeps drawing while
+/// the page's clock stands still, so a page that moves something a little on every call would rush
+/// ahead of one that looks at the time.
+pub const PACE: str = "(() => {
+  const real = window.requestAnimationFrame.bind(window), step = @STEP@, waiting = new Map()
+  let last = -Infinity, count = 0, set = false
+  const run = time => {
+    set = false
+    if (!waiting.size) return
+    const now = performance.now()
+    if (now - last < step - 1) { set = true; real(run); return }
+    last = now
+    const due = [...waiting]
+    waiting.clear()
+    for (const [, each] of due) try { each(time) } catch (e) { reportError(e) }
+  }
+  window.requestAnimationFrame = each => {
+    if (typeof each !== 'function') throw new TypeError('requestAnimationFrame takes a function')
+    waiting.set(++count, each)
+    if (!set) { set = true; real(run) }
+    return count
+  }
+  window.cancelAnimationFrame = id => { waiting.delete(id) }
+})()"
+
 /// Stops every transition, so that a changed color shows at once.
 pub const STILL: str = "() => {
   const sheet = new CSSStyleSheet()

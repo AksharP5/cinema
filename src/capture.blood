@@ -180,7 +180,7 @@ priv fn Recorder.find_focus(mut r: Recorder, focused: bool) fails { Fault } {
 
 /// Saves the browser's own picture of this frame, or reuses the last one if nothing moved.
 priv fn Recorder.photograph(mut r: Recorder) -> u32 needs { std.sys.Fs } fails { Fault } {
-    let raw = r.browser.call("Page.captureScreenshot", "{\"format\":\"png\",\"optimizeForSpeed\":true}")?
+    let raw = r.browser.picture("{\"format\":\"png\",\"optimizeForSpeed\":true}")?
     if payload(raw).eq(payload(r.last_shot)) { return r.shots - 1 }
     let png = try { std.enc.base64_decode_vec(std.json.Cursor.new(raw).field("result")?.field("data")?.as_str_raw()?, .Standard)? } catch {
         _ => fail Fault { msg: "the browser returned no picture" }
@@ -488,13 +488,37 @@ priv fn Recorder.collect_images(mut r: Recorder) needs { std.sys.Fs } fails { Fa
     }
 }
 
+priv const SUBFOLDERS: [str; 4] = ["fonts", "images", "prints", "reference"]
+
+/// Clears an earlier take out of `dir`, finished or not. Refuses a folder that holds anything else.
+priv fn make_room(dir: str) needs { std.sys.Fs } fails { Fault } {
+    let there = std.sys.Fs.list(dir) catch { _ => return }
+    if there.is_empty() { return }
+    let whole = for e in there { if e.name == "take.json" { break true } } else { false }
+    let ours: u64 = 0
+    for e in there { for sub in SUBFOLDERS { if e.name == sub { ours += 1 } } }
+    if (!whole && ours < 4) || ours + (if whole { 1u64 } else { 0 }) != there.len() { fail Fault { msg: "$dir has other files in it; choose a new folder for the take" } }
+    for sub in SUBFOLDERS { let _ = try std.sys.Fs.remove_tree("$dir/$sub") }
+    if whole { std.sys.Fs.remove("$dir/take.json") catch { e => fail Fault { msg: "cannot replace the take in $dir: $e" } } }
+}
+
 /// Records `address` while following `steps`, into the folder `dir`. `progress` is told the time.
 pub fn capture(address: str, steps: [Step], dir: str, options: CaptureOptions, progress: (u64) -> ()) -> Take needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
-    for sub in ["fonts", "images", "prints", "reference"] {
+    try { record(address, steps, dir, options, false, progress)? } catch {
+        Fault { msg } => {
+            if msg != CHOKED { fail Fault { msg } }
+            record(address, steps, dir, options, true, progress)?
+        }
+    }
+}
+
+priv fn record(address: str, steps: [Step], dir: str, options: CaptureOptions, steady: bool, progress: (u64) -> ()) -> Take needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    make_room(dir)?
+    for sub in SUBFOLDERS {
         std.sys.Fs.make_dir_all("$dir/$sub") catch { e => fail Fault { msg: "cannot create $e" } }
     }
     let r = Recorder {
-        browser: Browser.open(options.browser, options.width, options.height, options.hosts)?
+        browser: Browser.open(options.browser, options.width, options.height, options.hosts, steady)?
         take: Take { width: options.width, height: options.height }
         naming: Naming {}
         ticks: 0, fps: options.fps, network: true
@@ -506,6 +530,7 @@ pub fn capture(address: str, steps: [Step], dir: str, options: CaptureOptions, p
     r.browser.call("DOM.enable", "{}")?
     r.browser.call("CSS.enable", "{}")?
     r.browser.call("Performance.enable", "{}")?
+    r.browser.call("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${std.json.encode(PACE.replace("@STEP@", "${1000.0 / options.fps.to_f64()}"))}}")?
     // The page loads on its own clock too, and settles for a second before the first frame.
     r.queue("Page.navigate", "{\"url\":${std.json.encode(address)}}")?
     r.mouse("mouseMoved", false)?

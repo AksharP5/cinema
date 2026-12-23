@@ -6,6 +6,8 @@ namespace cinema
 /// Must be consumed by `Browser.close`.
 pub struct Browser {
     priv child: std.sys.IoChild
+    /// Whether it draws at the pace of a screen rather than as fast as it can.
+    priv steady: bool
     priv profile: str
     priv inbox: std.bytes.Bytes
     priv next: u64
@@ -57,8 +59,13 @@ priv fn find_browser(asked: str) -> str needs { std.sys.Env, std.sys.Fs } fails 
     fail Fault { msg: "no Chromium or Chrome found; install one or pass --browser PATH" }
 }
 
+/// What went wrong when a browser drawing as fast as it can gets behind with its own work. Every
+/// picture then takes longer than the last. One that draws at the pace of a screen takes longer
+/// overall and never gets there.
+pub const CHOKED: str = "the browser cannot keep up with drawing this page"
+
 /// Starts a headless browser showing a blank page. `hosts` may be reached besides this machine.
-pub fn Browser.open(asked: str, width: u32, height: u32, hosts: [str]) -> Browser needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+pub fn Browser.open(asked: str, width: u32, height: u32, hosts: [str], steady: bool) -> Browser needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
     let program = find_browser(asked)?
     let profile = std.path.join(std.sys.temp_dir(), "cinema-${std.perf.now_ns()}")
     std.sys.Fs.make_dir_all(profile) catch { e => fail Fault { msg: "cannot create a browser profile: $e" } }
@@ -74,16 +81,17 @@ pub fn Browser.open(asked: str, width: u32, height: u32, hosts: [str]) -> Browse
         // Unhinted grayscale text at a fixed color space looks the same on every machine.
         "--disable-lcd-text", "--force-color-profile=srgb", "--hide-scrollbars",
         "--run-all-compositor-stages-before-draw", "--disable-threaded-animation", "--disable-threaded-scrolling",
-        "--disable-checker-imaging", "--disable-frame-rate-limit", "--disable-gpu-vsync", "--disable-image-animation-resync",
+        "--disable-checker-imaging", "--disable-gpu-vsync", "--disable-image-animation-resync",
         "--disable-site-isolation-trials", "--disable-features=IsolateOrigins,site-per-process",
         "about:blank",
     ]
+    if !steady { args.push("--disable-frame-rate-limit") }
     let command = std.sys.Command {
         program: "/bin/sh", args: move args, cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 0
     }
     let options = std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }
     let child = std.sys.spawn_io(command, options) catch { e => fail Fault { msg: "cannot start $program: $e" } }
-    let b = Browser { child: move child, profile, inbox: std.bytes.Bytes.new(), next: 0, asked: [], session: "", other: "", worlds: Map.new(), kept: [] }
+    let b = Browser { child: move child, steady, profile, inbox: std.bytes.Bytes.new(), next: 0, asked: [], session: "", other: "", worlds: Map.new(), kept: [] }
     errdefer Browser.close(move b)
     try { b.prepare(width, height)? } catch { Fault { msg } => fail Fault { msg: "$program: $msg${last_words(b.profile)}" } }
     b
@@ -198,6 +206,15 @@ priv fn Browser.next_match(mut b: Browser, id: u64, method: str, patience: u64) 
         if got == id && name == method { return .Some(move raw) }
         b.kept.push(Message { id: got, method: name, body: move raw })
     }
+}
+
+/// Takes a picture of the tab in front and answers with the PNG.
+pub fn Browser.picture(mut b: Browser, params: str) -> Vec<u8> fails { Fault } {
+    let id = b.send("Page.captureScreenshot", params)?
+    if b.steady { return b.reply(id)? }
+    let raw = b.next_match(id, "", 1_500_000_000)? ?? fail Fault { msg: CHOKED.clone() }
+    b.kept.push(Message { id, method: "", body: move raw })
+    b.reply(id)?
 }
 
 pub fn Browser.call(mut b: Browser, method: str, params: str) -> Vec<u8> fails { Fault } {

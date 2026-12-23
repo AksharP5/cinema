@@ -67,7 +67,7 @@ priv fn data_url(bytes: [u8]) -> str {
 
 /// Photographs a stretch of the tab in front, `scale` pixels to one of its own.
 pub fn Recorder.shoot(mut r: Recorder, w: f64, h: f64, scale: u32) -> Vec<u8> fails { Fault } {
-    let raw = r.browser.call("Page.captureScreenshot", "{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,\"width\":$w,\"height\":$h,\"scale\":$scale}}")?
+    let raw = r.browser.picture("{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,\"width\":$w,\"height\":$h,\"scale\":$scale}}")?
     try { std.enc.base64_decode_vec(std.json.Cursor.new(raw).field("result")?.field("data")?.as_str_raw()?, .Standard)? } catch { _ => fail Fault { msg: "the browser returned no picture" } }
 }
 
