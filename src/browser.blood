@@ -23,7 +23,7 @@ priv const PATIENCE: u64 = 30_000_000_000
 /// Moves the pipe Blood gives a child (stdin and stdout) to the descriptors Chromium's
 /// `--remote-debugging-pipe` reads and writes. A pipe, unlike a debugging port, is not
 /// reachable by other programs.
-priv const LAUNCH: str = "export FONTCONFIG_FILE=\"$$1\"; shift; exec \"$$0\" \"$$@\" 3<&0 4>&1 0</dev/null 1>/dev/null 2>/dev/null"
+priv const LAUNCH: str = "export FONTCONFIG_FILE=\"$$1/fonts.conf\"; log=\"$$1/log\"; shift; exec \"$$0\" \"$$@\" 3<&0 4>&1 0</dev/null 1>/dev/null 2>\"$$log\""
 
 /// Turns off font hinting, which bends letters to fit one machine's pixels. Chromium has no switch
 /// for it on Linux, so this goes in front of the system's font settings.
@@ -59,7 +59,7 @@ pub fn Browser.open(asked: str, width: u32, height: u32, hosts: [str]) -> Browse
     let rules = "MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1"
     for h in hosts { rules.push(", EXCLUDE $h") }
     let args: Vec<str> = [
-        "-c", LAUNCH.clone(), program.clone(), "$profile/fonts.conf",
+        "-c", LAUNCH.clone(), program.clone(), profile.clone(),
         "--headless=new", "--remote-debugging-pipe", "--user-data-dir=$profile",
         "--host-resolver-rules=$rules", "--window-size=$width,$height",
         "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync",
@@ -77,11 +77,24 @@ pub fn Browser.open(asked: str, width: u32, height: u32, hosts: [str]) -> Browse
     let child = std.sys.spawn_io(command, options) catch { e => fail Fault { msg: "cannot start $program: $e" } }
     let b = Browser { child: move child, profile, inbox: std.bytes.Bytes.new(), next: 0, session: "", kept: [] }
     errdefer Browser.close(move b)
+    try { b.prepare(width, height)? } catch { Fault { msg } => fail Fault { msg: "$program: $msg${last_words(profile)}" } }
+    b
+}
+
+/// What the browser complained about before it stopped, if anything.
+priv fn last_words(profile: str) -> str needs { std.sys.Fs } {
+    let log = std.sys.Fs.read_text("$profile/log") ?? ""
+    let lines: Vec<str> = [l.trim() for l in log.lines() if !l.trim().is_empty()]
+    if lines.is_empty() { return "" }
+    "\n  ${std.text.join([lines[i].clone() for i in lines.len().saturating_sub(4)..lines.len()], "\n  ")}"
+}
+
+/// Opens a blank tab of the right size.
+priv fn Browser.prepare(mut b: Browser, width: u32, height: u32) fails { Fault } {
     let target = b.text("Target.createTarget", "{\"url\":\"about:blank\"}", "targetId")?
     b.session = b.text("Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}", "sessionId")?
     b.call("Page.enable", "{}")?
     b.call("Emulation.setDeviceMetricsOverride", "{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":1,\"mobile\":false}")?
-    b
 }
 
 /// Stops the browser and deletes its profile.
