@@ -302,7 +302,8 @@ pub fn Style.set(mut s: Style, name: str, value: str) {
         "font-family" => s.family = value.clone()
         "font-weight" => s.weight = parse_number(value).to_u32()
         "font-style" => s.italic = value.starts_with("italic") || value.starts_with("oblique")
-        "font-size" => s.size = parse_number(value)
+        // Browsers set type in whole 64ths of a pixel and drop the rest, which adds up along a line.
+        "font-size" => s.size = (parse_number(value) * 64.0).floor() / 64.0
         "letter-spacing" => s.spacing = parse_number(value)
         "text-decoration-line" => {
             s.underline = value.contains("underline")
