@@ -416,7 +416,7 @@ priv fn Reader.christen(mut r: Reader, of_node: Map<u64, u64>, home: str, mut us
         if given.is_empty() { given = r.attribute(i, "id").to_owned() }
         let tag = std.text.ascii_lower_str(r.string(r.page.nodes.node_name[i]).to_owned())
         if tag == "html" { given = if home.is_empty() { "page" } else { "$home/page" } }
-        homes.push(if given.is_empty() || tag == "html" { around.clone() } else { given.clone() })
+        homes.push(if given.is_empty() || (tag == "html" && !home.is_empty()) { around.clone() } else { given.clone() })
         let key = r.page.nodes.backend_node_id[i]
         if n.names.lookup(key) is .Some(name) {
             r.ids.push(name)

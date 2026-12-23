@@ -70,6 +70,13 @@ test "a password stays private when the page shows it" {
     assert other.find("name/text") is .Some(_)
 }
 
+test "parts nobody named never pass for named ones" {
+    let take = Take { width: 100, height: 100 }
+    let naming = Naming {}
+    let scene = read_scene(laid_out([(-1, "HTML", "", "", 1), (0, "#text", "", "Loose", 2), (0, "DIV", "id=text", "", 3), (2, "#text", "", "Kept", 4)]), Form { fields: [] }, Map.new(), false, mut naming, mut take)
+    assert [l.id.clone() for l in scene.layers] == ["page", "page/text", "text", "text/text"]
+}
+
 test "a control or canvas inside something private is not pictured" {
     let take = Take { width: 100, height: 100 }
     let naming = Naming {}
