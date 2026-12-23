@@ -76,10 +76,20 @@ pub struct Face {
 }
 
 @derive(std.Json)
-pub struct Token { pub name: str, pub value: str }
+pub struct Token {
+    pub name: str
+    pub value: str
+    /// The other variables its value is made from.
+    @std.Json(omit_empty: true) pub of: Vec<Source> = []
+}
 
 @derive(std.Json)
-pub struct Rule { pub p: str, pub v: str }
+pub struct Rule {
+    pub p: str
+    pub v: str
+    /// The variables its colors came from: an empty list when none did, missing when nobody knows.
+    @std.Json(omit_empty: true) pub of: Option<Vec<Source>> = .None
+}
 
 pub struct Take {
     pub dir: str = ""
@@ -148,7 +158,10 @@ pub fn Take.styles(take: Take) -> Vec<Style> {
     let out: Vec<Style> = []
     for sheet in take.sheets {
         let s = Style {}
-        for r in sheet { s.set(r.p, r.v) }
+        for r in sheet {
+            s.set(r.p, r.v)
+            if r.of is .Some(sources) { s.trace(r, sources) }
+        }
         out.push(move s)
     }
     out

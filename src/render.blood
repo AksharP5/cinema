@@ -30,7 +30,9 @@ pub fn dress(mut take: Take, film: Film) {
 }
 
 /// Paints one frame of the film.
-pub fn Painter.shot(mut p: Painter, a: Assets, take: Take, styles: [Style], film: Film, shot: Shot, photos: Map<u32, Picture>) {
+pub fn Painter.shot(mut p: Painter, a: Assets, take: Take, recorded: [Style], film: Film, shot: Shot, photos: Map<u32, Picture>) {
+    let dyed: Vec<Style> = if shot.swaps.is_empty() { [] } else { [s.dyed(shot.swaps) for s in recorded] }
+    let styles: [Style] = if shot.swaps.is_empty() { recorded } else { dyed }
     let w = p.canvas.w.to_f64()
     let h = p.canvas.h.to_f64()
     let seat = film.seat(take)
@@ -49,7 +51,7 @@ pub fn Painter.shot(mut p: Painter, a: Assets, take: Take, styles: [Style], film
         looks.push(Look { lens: shot.pose.lens(z, w, h), lift: lift.to_f32(), height: std.f64.clamp((z - base) / (320.0 * seat.scale), 0.0, 1.0).to_f32(), sheet: sheet[i], backing: if lift > 0.0 && sheet[i] { behind(scene, styles, i) } else { Color {} } })
     }
     let order: Vec<u64> = if shot.heights.is_empty() { [i for i in 0..scene.layers.len()] } else { paint_order(scene, styles, shot.heights) }
-    p.swaps = [s for s in shot.swaps]
+    p.swaps = shot.swaps.clone()
     p.scene(a, scene, styles, seat, order, looks)
     p.swaps = []
 

@@ -69,6 +69,8 @@ pub struct Style {
     pub cut: str = ""
     pub mask: Option<Gradient> = .None
     pub blend: str = ""
+    /// Which CSS variables its colors came from.
+    pub dyes: Vec<Dye> = []
 }
 
 /// The properties a take records, with what each computes to when nobody set it, which a take leaves
@@ -109,6 +111,22 @@ priv fn arguments(text: str) -> Vec<f64> {
     out
 }
 
+priv fn to_linear(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }
+
+/// Colors outside sRGB lose what does not fit, as they do in the browser.
+priv fn from_linear(r: f64, g: f64, b: f64, a: f64) -> Color {
+    let v: Vec<u8> = [unit(if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.pow(1.0 / 2.4) - 0.055 }) for c in [r, g, b]]
+    Color { r: v[0], g: v[1], b: v[2], a: unit(a) }
+}
+
+/// CIE Lab, seen under D50 light as CSS defines it.
+priv fn from_lab(l: f64, a: f64, b: f64, alpha: f64) -> Color {
+    let fy = (l + 16.0) / 116.0
+    let v: Vec<f64> = [if f * f * f > 216.0 / 24389.0 { f * f * f } else { (116.0 * f - 16.0) * 27.0 / 24389.0 } for f in [fy + a / 500.0, fy, fy - b / 200.0]]
+    let (x, y, z) = (v[0] * 0.9642957, v[1], v[2] * 0.8251046)
+    from_linear(3.1338561 * x - 1.6168667 * y - 0.4906146 * z, 1.9161415 * y - 0.9787684 * x + 0.033454 * z, 0.0719453 * x - 0.2289914 * y + 1.4052427 * z, alpha)
+}
+
 /// Every color syntax a computed style can hold, plus the hex and named colors people write.
 pub fn parse_color(text: str) -> Option<Color> {
     let t = text.trim()
@@ -129,6 +147,32 @@ pub fn parse_color(text: str) -> Option<Color> {
         let v = arguments(t)
         if v.len() < 3 { return .None }
         return .Some(Color { r: unit(v[0]), g: unit(v[1]), b: unit(v[2]), a: unit(v.get(3) ?? 1.0) })
+    }
+    if t.starts_with("color(srgb-linear ") || t.starts_with("color(display-p3 ") {
+        let v = arguments(t)
+        if v.len() < 3 { return .None }
+        let a = v.get(3) ?? 1.0
+        if t.starts_with("color(srgb") { return .Some(from_linear(v[0], v[1], v[2], a)) }
+        let (r, g, b) = (to_linear(v[0]), to_linear(v[1]), to_linear(v[2]))
+        return .Some(from_linear(1.2249401 * r - 0.2249404 * g, 1.0420571 * g - 0.0420569 * r, 1.0982735 * b - 0.0196376 * r - 0.0786361 * g, a))
+    }
+    if t.starts_with("lab(") || t.starts_with("lch(") {
+        let v = arguments(t.replace("%", ""))
+        if v.len() < 3 { return .None }
+        let turn = v[2] * std.f64.PI / 180.0
+        return .Some(from_lab(v[0], if t.starts_with("lch(") { v[1] * turn.cos() } else { v[1] }, if t.starts_with("lch(") { v[1] * turn.sin() } else { v[2] }, v.get(3) ?? 1.0))
+    }
+    if t.starts_with("hsl") {
+        let v = arguments(t.replace("deg", ""))
+        if v.len() < 3 { return .None }
+        let reach = v[1] * std.f64.min(v[2], 1.0 - v[2])
+        let part: [f64; 3] = [0.0, 8.0, 4.0]
+        for i in 0..3u64 {
+            let k = part[i] + v[0] / 30.0
+            k -= (k / 12.0).floor() * 12.0
+            part[i] = v[2] - reach * std.f64.clamp(std.f64.min(k - 3.0, 9.0 - k), -1.0, 1.0)
+        }
+        return .Some(Color { r: unit(part[0]), g: unit(part[1]), b: unit(part[2]), a: unit(v.get(3) ?? 1.0) })
     }
     if t == "transparent" { return .Some(Color {}) }
     .Some(from_bits(color.lookup_named(t)?))

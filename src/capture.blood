@@ -516,7 +516,7 @@ pub fn capture(address: str, steps: [Step], dir: str, options: CaptureOptions, p
     for id in move std.mem.take(mut r.waiting) { let _ = r.browser.reply(id)? }
     if r.browser.ask("() => location.protocol === 'chrome-error:' ? 'dead' : ''")? == "dead" { fail Fault { msg: "nothing answers at $address" } }
     r.take.title = r.browser.ask("() => document.title")?
-    r.take.tokens = std.json.decode<Vec<Token>>(r.browser.ask(TOKENS)?) ?? []
+    r.take.tokens = [Token { name: v.name.clone(), value: v.value.clone() } for v in r.variables([])?]
     r.event("move", "")
     r.look()?
     for step in steps {
@@ -525,6 +525,7 @@ pub fn capture(address: str, steps: [Step], dir: str, options: CaptureOptions, p
         progress(r.now())
     }
     r.take.duration = r.now()
+    r.trace_colors()?
     r.collect_images()?
     r.naming.fonts = std.mem.take(mut r.enclosed)
     r.collect_fonts(true)?

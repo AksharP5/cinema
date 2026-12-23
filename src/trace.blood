@@ -1,0 +1,239 @@
+/// Finding out which CSS variable each color on the page came from. The browser only reports the
+/// colors themselves, so this changes the variables one after another and looks at what follows.
+/// It runs once the recording is over, on the page as the steps left it.
+namespace cinema
+
+/// A CSS variable on the page. `wrap` is the function its bare numbers belong in, if any.
+@derive(std.Json)
+priv struct Variable { name: str, value: str, wrap: str = "" }
+
+/// The page's color variables, once the ones in `set` have been given other values.
+pub fn Recorder.variables(mut r: Recorder, set: [(str, str)]) -> Vec<Variable> fails { Fault } {
+    let list = std.text.join(["[${std.json.encode(name)},${std.json.encode(value)}]" for (name, value) in set], ",")
+    std.json.decode<Vec<Variable>>(r.browser.ask(TOKENS.replace("@SET@", "[$list]"))?) ?? []
+}
+
+/// As different from the variable's color as sRGB allows, with the same transparency.
+priv fn Variable.opposite(v: Variable) -> Option<Color> {
+    let c = parse_color(v.value)?
+    .Some(Color { r: if c.r < 128 { 255 } else { 0 }, g: if c.g < 128 { 255 } else { 0 }, b: if c.b < 128 { 255 } else { 0 }, a: c.a })
+}
+
+/// A color of fully on and fully off channels, the way the variable writes its own.
+priv fn Variable.write(v: Variable, c: Color) -> str {
+    if v.wrap == "rgb" { return "${c.r} ${c.g} ${c.b}" }
+    if v.wrap == "" { return "rgba(${c.r}, ${c.g}, ${c.b}, ${c.a.to_f64() / 255.0})" }
+    let on = (if c.r > 0 { 1u64 } else { 0 }) + (if c.g > 0 { 2 } else { 0 }) + (if c.b > 0 { 4 } else { 0 })
+    let hues: [u32; 8] = [0, 0, 120, 60, 240, 300, 180, 0]
+    if on == 0 { "0 0% 0%" } else if on == 7 { "0 0% 100%" } else { "${hues[on]} 100% 50%" }
+}
+
+/// How far one channel went, as a share of how far the variable's did.
+priv fn share(was: u8, now: u8, from: u8, to: u8) -> f32 {
+    let v = (now.to_f32() - was.to_f32()) / (to.to_f32() - from.to_f32())
+    (v * 1000.0 + 0.5).floor() / 1000.0
+}
+
+/// What a color that turned from `was` into `now` owes to variable `name`, turned from `from` to `to`.
+priv fn owed(name: str, at: u64, was: Color, now: Color, from: Color, to: Color) -> Source {
+    let mix = [share(was.r, now.r, from.r, to.r), share(was.g, now.g, from.g, to.g), share(was.b, now.b, from.b, to.b)]
+    let whole = for v in mix { if (v - 1.0).abs() > 0.016 { break false } } else { true }
+    Source { name: name.clone(), at, mix: if whole { [] } else { mix.to_vec() } }
+}
+
+/// Leaves out the variables that only count because another one in the list is made from them.
+priv fn nearest_of(sources: [Source], made_from: Map<str, Vec<Source>>) -> Vec<Source> {
+    let out: Vec<Source> = []
+    for one in sources {
+        let behind = for other in sources {
+            if other.at == one.at && (for s in made_from.lookup(other.name) ?? [] { if s.name == one.name { break true } } else { false }) { break true }
+        } else { false }
+        if !behind { out.push(one.clone()) }
+    }
+    out
+}
+
+/// A color on the page: the layer and property it belongs to, and the property's whole value.
+priv struct Spot { id: str, property: str, value: str, at: u64, color: Color }
+
+priv fn Spot.key(s: Spot) -> str { "${s.id} ${s.property} ${s.at}" }
+
+/// Every color on the page as it is now.
+priv fn Recorder.spots(mut r: Recorder) -> Vec<Spot> fails { Fault } {
+    let form = std.json.decode<Form>(r.browser.ask(PARTS)?) ?? Form {}
+    for f in mut form.fields { f.shot = r.shown.lookup(f.key) ?? "" }
+    let raw = r.browser.call("DOMSnapshot.captureSnapshot", snapshot_params())?
+    let snap = try { std.json.Cursor.new(raw).field("result")?.decode<Snapshot>()? } catch { _ => fail Fault { msg: "cannot read the page's layout" } }
+    // On the side, since none of this is part of the recording.
+    let naming = r.naming.names_only()
+    let take = Take { width: r.take.width, height: r.take.height }
+    let scene = read_scene(move snap, form, Map.new(), false, mut naming, mut take)
+    let out: Vec<Spot> = []
+    for l in scene.layers {
+        for rule in take.sheets[l.style.to_u64()] {
+            let colors = colors_in(rule.p, rule.v)
+            for at in 0..colors.len() { out.push(Spot { id: l.id.clone(), property: rule.p.clone(), value: rule.v.clone(), at, color: colors[at] }) }
+        }
+    }
+    out
+}
+
+/// Writes down in the take which variables its colors came from.
+pub fn Recorder.trace_colors(mut r: Recorder) fails { Fault } {
+    if r.take.tokens.is_empty() { return }
+    r.browser.ask(STILL)?
+    let known = r.variables([])?
+    let before = r.spots()?
+    let place: Map<str, u64> = Map.new()
+    for i in 0..before.len() { place.insert(before[i].key(), i) }
+    let found: Vec<Vec<Source>> = [[] for _ in 0..before.len()]
+    let made_from: Map<str, Vec<Source>> = Map.new()
+
+    // Most pages use a few of their variables at a time, so they are ruled out in handfuls.
+    let queue: Vec<(u64, u64)> = []
+    for i in 0..(known.len() + 15) / 16 { queue.push((i * 16, std.num.min(i * 16 + 16, known.len()))) }
+    while (try queue.pop()).ok() is .Some(next) {
+        let (from, to) = next
+        let set: Vec<(str, str)> = []
+        for v in known[from..to] { if v.opposite() is .Some(c) { set.push((v.name.clone(), v.write(c))) } }
+        if set.is_empty() { continue }
+        let after = r.variables(set)?
+        let moved: Vec<(u64, Color)> = []
+        for s in r.spots()? { if place.lookup(s.key()) is .Some(i) && before[i].color != s.color { moved.push((i, s.color)) } }
+        if moved.is_empty() { continue }
+        if to - from > 1 {
+            queue.push((from, (from + to) / 2))
+            queue.push(((from + to) / 2, to))
+            continue
+        }
+        let v = known[from]
+        let was = parse_color(v.value) ?? continue
+        let now = v.opposite() ?? continue
+        for (i, color) in moved { found[i].push(owed(v.name, before[i].at, before[i].color, color, was, now)) }
+        for other in after {
+            if other.name == v.name { continue }
+            let old = for k in known { if k.name == other.name { break parse_color(k.value) } } else { .None }
+            if old is .Some(a) && parse_color(other.value) is .Some(b) && a != b {
+                let list = made_from.lookup(other.name) ?? []
+                list.push(owed(v.name, 0, a, b, was, now))
+                made_from.insert(other.name.clone(), move list)
+            }
+        }
+    }
+    r.variables([])?
+    for t in mut r.take.tokens { t.of = nearest_of(made_from.lookup(t.name) ?? [], made_from) }
+    let sources: Vec<Vec<Source>> = [nearest_of(list, made_from) for list in found]
+    r.credit(before, sources)
+}
+
+/// A color a layer rested on, and where that came from.
+priv struct Rest { color: Color, of: Vec<Source> }
+
+priv fn Source.faded(s: Source, by: f32) -> Source {
+    Source { name: s.name.clone(), mix: [((s.mix.get(i) ?? 1.0) * by * 1000.0 + 0.5).floor() / 1000.0 for i in 0..3u64] }
+}
+
+/// What a color part of the way from one place a layer rested to another owes to the variables behind
+/// both, which is how every frame of a transition looks.
+priv fn midway(rests: [Rest], c: Color) -> Option<Vec<Source>> {
+    for a in rests {
+        for b in rests {
+            let way = [(a.color.r, b.color.r, c.r), (a.color.g, b.color.g, c.g), (a.color.b, b.color.b, c.b)]
+            let far: f32 = 0.0
+            let k: f32 = 0.0
+            for (from, to, at) in way {
+                let d = to.to_f32() - from.to_f32()
+                if d.abs() > far.abs() {
+                    far = d
+                    k = (at.to_f32() - from.to_f32()) / d
+                }
+            }
+            if far <= 0.0 || k <= 0.0 || k >= 1.0 { continue }
+            if for (from, to, at) in way { if (from.to_f32() + (to.to_f32() - from.to_f32()) * k - at.to_f32()).abs() > 1.6 { break true } } else { false } { continue }
+            let out: Vec<Source> = []
+            for s in a.of { out.push(s.faded(1.0 - k)) }
+            for s in b.of { out.push(s.faded(k)) }
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+/// Gives every scene's styles their sources. What was not on screen at the end goes by what had the
+/// same value in the same property, as long as all of that came from the same place, and then by the
+/// one variable with that color.
+priv fn Recorder.credit(mut r: Recorder, spots: [Spot], found: [Vec<Source>]) {
+    let exact: Map<str, Vec<Source>> = Map.new()
+    for i in 0..spots.len() {
+        let key = "${spots[i].id} ${spots[i].property} ${spots[i].value}"
+        let list = exact.lookup(key) ?? []
+        for one in found[i] { list.push(one.clone()) }
+        exact.insert(key, move list)
+    }
+    let alike: Map<str, Option<Vec<Source>>> = Map.new()
+    for s in spots {
+        let key = "${s.property} ${s.value}"
+        let mine = exact.lookup("${s.id} $key")
+        if alike.lookup(key) is .Some(other) { if other != mine { alike.insert(key, .None) } } else { alike.insert(key, mine) }
+    }
+    let old = std.mem.take(mut r.take.sheets)
+    // First what is certain, then the colors in between.
+    let rests: Map<str, Vec<Rest>> = Map.new()
+    let known: Map<str, u32> = Map.new()
+    let ids: Map<str, u32> = Map.new()
+    let sheets: Vec<Vec<Rule>> = []
+    for final in [false, true] {
+        for scene in mut r.take.scenes {
+            for l in mut scene.layers {
+                let mine = "${l.style} ${l.id}"
+                if known.lookup(mine) is .Some(i) {
+                    if final { l.style = i }
+                    continue
+                }
+                let rules = old[l.style.to_u64()].clone()
+                for rule in mut rules {
+                    let colors = colors_in(rule.p, rule.v)
+                    if colors.is_empty() { continue }
+                    let key = "${rule.p} ${rule.v}"
+                    rule.of = if exact.lookup("${l.id} $key") is .Some(list) { .Some(list) } else { alike.lookup(key) ?? .None }
+                    if colors.len() != 1 { continue }
+                    if rule.of is .None && only_token(r.take.tokens, colors[0]) is .Some(name) { rule.of = .Some([Source { name }]) }
+                    let place = "${l.id} ${rule.p}"
+                    if final {
+                        if rule.of is .None { rule.of = midway(rests.lookup(place) ?? [], colors[0]) }
+                    } else if rule.of is .Some(of) {
+                        let list = rests.lookup(place) ?? []
+                        list.push(Rest { color: colors[0], of: of.clone() })
+                        rests.insert(place, move list)
+                    }
+                }
+                if !final {
+                    known.insert(mine, 0)
+                    continue
+                }
+                let text = std.json.encode(rules)
+                let i = ids.lookup(text) ?? sheets.len().to_u32()
+                if i.to_u64() == sheets.len() {
+                    sheets.push(move rules)
+                    ids.insert(text, i)
+                }
+                known.insert(mine, i)
+                l.style = i
+            }
+        }
+        if !final { known.clear() }
+    }
+    r.take.sheets = move sheets
+}
+
+/// The variable with this color, if there is exactly one.
+priv fn only_token(tokens: [Token], c: Color) -> Option<str> {
+    let out: Option<str> = .None
+    for t in tokens {
+        if parse_color(t.value) is .Some(v) && v.r == c.r && v.g == c.g && v.b == c.b {
+            if out is .Some(_) { return .None }
+            out = .Some(t.name.clone())
+        }
+    }
+    out
+}

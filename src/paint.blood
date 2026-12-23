@@ -63,7 +63,7 @@ pub struct Painter {
     blurs: Map<str, Blur> = Map.new()
     icons: Map<str, Icon> = Map.new()
     curves: Vec<Vec<u8>> = []
-    /// Colors to replace wherever the page uses them.
+    /// Colors to replace in drawings, which name their own. Styles come already changed.
     pub swaps: Vec<Swap> = []
     /// Soft clip edges already worked out, newest last.
     clips: Vec<Edge> = []
@@ -270,14 +270,6 @@ pub fn Box.outline(b: Box, mut out: svg.PathBuf, hole: bool) {
     if b.x1 > b.x0 && b.y1 > b.y0 { oval_rect(mut out, b.x0, b.y0, b.x1, b.y1, b.radius, b.tall, hole) }
 }
 
-/// What the page's color `c` has become. Its transparency carries over.
-pub fn Painter.tint(p: Painter, c: Color) -> Color {
-    for s in p.swaps {
-        if s.from.r == c.r && s.from.g == c.g && s.from.b == c.b { return Color { r: s.to.r, g: s.to.g, b: s.to.b, a: ((c.a.to_u32() * s.to.a.to_u32() + 127) / 255).to_u8() } }
-    }
-    c
-}
-
 pub fn Painter.shape(mut p: Painter, path: svg.PathBuf, lens: Lens, paint: Paint, clip: Clip) {
     p.mask.path(path, lens)
     p.canvas.fill(mut p.mask, paint, [], clip)
@@ -315,7 +307,7 @@ pub fn Painter.scene(mut p: Painter, a: Assets, scene: Scene, styles: [Style], s
         if clip.x0 < clip.x1 && clip.y0 < clip.y1 {
             let s = styles[l.style.to_u64()]
             let ink: Option<Paint> = if l.ink.is_empty() { .None } else if index.lookup(l.ink) is .Some(at) && s.gradient is .Some(g) {
-                .Some(ramp(p.dyed(g), box_of(scene.layers[at], Style {}, seat), scene.layers[at].seen(seat, looks[i]).lens))
+                .Some(ramp(g, box_of(scene.layers[at], Style {}, seat), scene.layers[at].seen(seat, looks[i]).lens))
             } else { .None }
             p.layer(a, l, s, seat, l.seen(seat, looks[i]), ink, clip)
         }
@@ -335,9 +327,6 @@ priv fn Layer.seen(l: Layer, seat: Seat, look: Look) -> Look {
     out.lens = look.lens.after(Lens.onto(x, y, x + l.w.to_f64() * seat.scale, y + l.h.to_f64() * seat.scale, q))
     out
 }
-
-/// A gradient in the theme of the moment.
-priv fn Painter.dyed(p: Painter, g: Gradient) -> Gradient { Gradient { angle: g.angle, corner: g.corner, stops: [Stop { at: x.at, color: p.tint(x.color) } for x in g.stops] } }
 
 /// How many pixels a step along the plane covers near (`x`, `y`).
 priv fn Lens.size_at(m: Lens, x: f64, y: f64) -> f64 {
@@ -497,13 +486,13 @@ pub fn Painter.layer(mut p: Painter, a: Assets, l: Layer, s: Style, seat: Seat, 
     while i > 0 {
         i -= 1
         let shadow = s.shadows[i]
-        if !shadow.inset { p.shadow(b, Shadow { x: shadow.x, y: shadow.y, blur: shadow.blur, spread: shadow.spread, color: p.tint(shadow.color), inset: false }, grow, opaque, look.lens, clip) }
+        if !shadow.inset { p.shadow(b, Shadow { x: shadow.x, y: shadow.y, blur: shadow.blur, spread: shadow.spread, color: shadow.color, inset: false }, grow, opaque, look.lens, clip) }
     }
     if s.glass.len() > 0 { p.glaze(b, s, grow, look.lens, clip) }
     if look.sheet && look.lift > 0.0 && look.backing.a > 0 {
         let path = svg.path_buf_new(12)
         b.outline(mut path, false)
-        p.shape(path, look.lens, .Solid(premultiply(p.tint(look.backing), look.lift)), clip)
+        p.shape(path, look.lens, .Solid(premultiply(look.backing, look.lift)), clip)
     }
     let print = a.pictures.get_view(l.print)
     if print is .Some(picture) { p.picture(picture, Box { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 }, 1.0, .None, look.lens, clip) }
@@ -518,19 +507,19 @@ pub fn Painter.layer(mut p: Painter, a: Assets, l: Layer, s: Style, seat: Seat, 
     if drawn && s.fill.a > 0 {
         let path = svg.path_buf_new(12)
         under.outline(mut path, false)
-        p.shape(path, look.lens, .Solid(premultiply(p.tint(s.fill), 1.0)), clip)
+        p.shape(path, look.lens, .Solid(premultiply(s.fill, 1.0)), clip)
     }
     if drawn && ink is .None && l.lines.is_empty() && s.gradient is .Some(g) {
         let path = svg.path_buf_new(12)
         under.outline(mut path, false)
-        p.shape(path, look.lens, ramp(p.dyed(g), b.inner(), look.lens), clip)
+        p.shape(path, look.lens, ramp(g, b.inner(), look.lens), clip)
     }
     for shadow in s.shadows {
         if !shadow.inset { continue }
         let inner = b.inner()
         let cut = inner.grown(0.0 - shadow.spread.to_f64() * grow, shadow.x.to_f64() * grow, shadow.y.to_f64() * grow)
         if shadow.blur.to_f64() * grow > 0.2 {
-            p.sink(inner, cut, shadow.blur.to_f64() * grow / 2.0, premultiply(p.tint(shadow.color), 1.0), look.lens, clip)
+            p.sink(inner, cut, shadow.blur.to_f64() * grow / 2.0, premultiply(shadow.color, 1.0), look.lens, clip)
             continue
         }
         cut.x0 = std.f64.max(cut.x0, inner.x0)
@@ -540,16 +529,16 @@ pub fn Painter.layer(mut p: Painter, a: Assets, l: Layer, s: Style, seat: Seat, 
         let path = svg.path_buf_new(24)
         inner.outline(mut path, false)
         cut.outline(mut path, true)
-        p.shape(path, look.lens, .Solid(premultiply(p.tint(shadow.color), 1.0)), clip)
+        p.shape(path, look.lens, .Solid(premultiply(shadow.color, 1.0)), clip)
     }
-    let seen = p.tint(if s.fill.a == 255 { s.fill } else { look.backing })
+    let seen = if s.fill.a == 255 { s.fill } else { look.backing }
     if look.sheet && look.height > 0.0 && seen.a == 255 && seen.r.to_u32() + seen.g.to_u32() + seen.b.to_u32() < 330 {
         let path = svg.path_buf_new(12)
         b.outline(mut path, false)
         p.shape(path, look.lens, .Solid(premultiply(Color { r: 160, g: 178, b: 255, a: (look.height * 44.0).to_u8() }, 1.0)), clip)
     }
     if drawn { p.borders(b, s, look.lens, clip) }
-    let ring = p.tint(s.ring_color)
+    let ring = s.ring_color
     if s.ring > 0.0 && ring.a > 0 {
         let gap = s.ring_gap.to_f64() * grow
         let path = svg.path_buf_new(24)
@@ -579,7 +568,7 @@ pub fn Painter.layer(mut p: Painter, a: Assets, l: Layer, s: Style, seat: Seat, 
 pub fn Painter.borders(mut p: Painter, b: Box, s: Style, lens: Lens, clip: Clip) {
     let w = b.border
     if w[0] + w[1] + w[2] + w[3] == 0.0 { return }
-    let c = [p.tint(s.border_color[0]), p.tint(s.border_color[1]), p.tint(s.border_color[2]), p.tint(s.border_color[3])]
+    let c = [s.border_color[0], s.border_color[1], s.border_color[2], s.border_color[3]]
     let round = b.radius[0] + b.radius[1] + b.radius[2] + b.radius[3] > 0.0
     let same = c[0] == c[1] && c[1] == c[2] && c[2] == c[3]
     if same && (round || w[0] * w[1] * w[2] * w[3] > 0.0) {
@@ -919,7 +908,7 @@ pub fn Painter.icon(mut p: Painter, markup: str, b: Box, s: Style, lens: Lens, c
     for shape in icon.shapes {
         p.mask.path(shape.path, place)
         p.mask.even_odd = shape.even_odd
-        p.canvas.fill(mut p.mask, .Solid(premultiply(p.tint(shape.color ?? s.color), shape.alpha)), [], clip)
+        p.canvas.fill(mut p.mask, .Solid(premultiply(if shape.color is .Some(c) { swapped(p.swaps, c) } else { s.color }, shape.alpha)), [], clip)
         p.mask.even_odd = false
     }
 }
@@ -934,8 +923,8 @@ pub fn Painter.text(mut p: Painter, a: Assets, face: u64, line: TextLine, s: Sty
     let spacing = s.spacing.to_f64() * grow
     let x = line.x.to_f64() * seat.scale + seat.x
     let y = snap(line.y.to_f64() * seat.scale + seat.y + (font.ascent * s.size + 0.5).floor().to_f64() * grow)
-    let color = premultiply(p.tint(s.color), 1.0)
-    let curve = curve_for(p.tint(s.color))
+    let color = premultiply(s.color, 1.0)
+    let curve = curve_for(s.color)
     let flat = lens == Lens {} && ink is .None
     // A justified line shares what is left of its width between its spaces.
     let blank = font.glyph(32)
@@ -944,7 +933,7 @@ pub fn Painter.text(mut p: Painter, a: Assets, face: u64, line: TextLine, s: Sty
     let gap = if spaces > 0.0 { (line.w.to_f64() * seat.scale - run.width.to_f64() * size - spacing * run.glyphs.len().to_f64()) / spaces } else { 0.0 }
     let i: f64 = 0.0
     let pushed: f64 = 0.0
-    let line_color = p.tint(s.line_color ?? s.color)
+    let line_color = s.line_color ?? s.color
     let lined = (s.underline || s.strike) && (line_color.a > 0 || !(ink is .None))
     let thick = if s.line_thick >= 0.0 { std.f64.max((s.line_thick.to_f64() * grow + 0.5).floor(), 1.0) } else { std.f64.max((size / 10.0).floor(), 1.0) }
     let under = if s.line_gap >= 0.0 { y + snap(s.line_gap.to_f64() * grow) } else { y + std.f64.max((size / 20.0).ceil(), 1.0) }

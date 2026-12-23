@@ -1,0 +1,193 @@
+/// Changing the colors of a take after it was recorded. A color that came from a CSS variable
+/// remembers which one, so a new theme reaches exactly what the page would have given it.
+namespace cinema
+
+/// A CSS variable that part of a value came from.
+@derive(Eq, std.Json)
+pub struct Source {
+    pub name: str
+    /// Which color of the value, for one that holds several, such as a gradient.
+    pub at: u64 = 0
+    /// How far red, green and blue follow the variable, when it was mixed with something else.
+    @std.Json(omit_empty: true) pub mix: Vec<f32> = []
+}
+
+/// What a variable was when the page was recorded, and what it is now.
+@derive(Eq)
+pub struct Swap { pub name: str, pub from: Color, pub to: Color }
+
+/// The places a style keeps a color.
+@derive(Copy, Eq)
+pub enum Slot { Words, Line, Fill, Ring, Edge { side: u64 }, Stop { at: u64 }, Shadow { at: u64 } }
+
+pub struct Dye { pub slot: Slot, pub name: str, pub mix: Vec<f32> }
+
+/// Where the `at`th color of a property is kept.
+pub fn slot_of(property: str, at: u64) -> Option<Slot> {
+    match property {
+        "color" => .Some(.Words)
+        "text-decoration-color" => .Some(.Line)
+        "background-color" => .Some(.Fill)
+        "outline-color" => .Some(.Ring)
+        "background-image" => .Some(.Stop(at))
+        "box-shadow" => .Some(.Shadow(at))
+        _ => for i in 0..4u64 { if property == "${SIDES[i]}color" { break .Some(.Edge(i)) } } else { .None }
+    }
+}
+
+/// Every color in a property's value, in the order `slot_of` counts them.
+pub fn colors_in(property: str, value: str) -> Vec<Color> {
+    if property == "box-shadow" { return [s.color for s in parse_shadows(value)] }
+    if property == "background-image" { return if parse_gradient(value) is .Some(g) { [s.color for s in g.stops] } else { [] } }
+    if slot_of(property, 0) is .None { return [] }
+    if parse_color(value) is .Some(c) { [c] } else { [] }
+}
+
+/// Notes where the colors of `rule` came from. One that came from no variable gets a nameless dye,
+/// so that it is not mistaken for one nobody looked into.
+pub fn Style.trace(mut s: Style, rule: Rule, sources: [Source]) {
+    for at in 0..colors_in(rule.p, rule.v).len() {
+        let .Some(slot) = slot_of(rule.p, at) else { continue }
+        let found = false
+        for one in sources {
+            if one.at != at { continue }
+            found = true
+            s.dyes.push(Dye { slot, name: one.name.clone(), mix: one.mix.clone() })
+        }
+        if !found { s.dyes.push(Dye { slot, name: "", mix: [] }) }
+    }
+}
+
+/// `c` after a variable it was made from changed. One used as it is hands over its new value; one
+/// that was mixed in moves the result by its share.
+priv fn Color.follow(c: Color, w: Swap, mix: [f32]) -> Color {
+    let a = if w.from.a == 0 { c.a.to_f64() } else { c.a.to_f64() * w.to.a.to_f64() / w.from.a.to_f64() }
+    let out = Color { r: w.to.r, g: w.to.g, b: w.to.b, a: std.f64.min(a + 0.5, 255.0).to_u8() }
+    if mix.len() != 3 { return out }
+    let moved = [(c.r, w.from.r, w.to.r, mix[0]), (c.g, w.from.g, w.to.g, mix[1]), (c.b, w.from.b, w.to.b, mix[2])]
+    let v: Vec<u8> = [std.f64.clamp(m.0.to_f64() + m.3.to_f64() * (m.2.to_f64() - m.1.to_f64()) + 0.5, 0.0, 255.0).to_u8() for m in moved]
+    out.r = v[0]
+    out.g = v[1]
+    out.b = v[2]
+    out
+}
+
+/// The color in one slot after `swaps`. One nobody looked into changes with whichever variable had
+/// the same color.
+priv fn Style.recolored(s: Style, slot: Slot, c: Color, swaps: [Swap]) -> Color {
+    let out = c
+    let traced = false
+    for d in s.dyes {
+        if d.slot != slot { continue }
+        traced = true
+        for w in swaps { if w.name == d.name { out = out.follow(w, d.mix) } }
+    }
+    if traced { out } else { swapped(swaps, c) }
+}
+
+/// Every variable that differs once the ones in `set` have, including those made from them.
+pub fn Take.recast(take: Take, move set: Vec<Swap>) -> Vec<Swap> {
+    if set.is_empty() { return set }
+    let out: Vec<Swap> = []
+    for t in take.tokens { if take.follow(t, set, 0) is .Some(w) { out.push(move w) } }
+    // The ones the film names come last: they win where only the value is known.
+    out.append_move(move set)
+    out
+}
+
+priv fn Take.follow(take: Take, token: Token, set: [Swap], depth: u32) -> Option<Swap> {
+    if depth > 0 { for w in set { if w.name == token.name { return .Some(w.clone()) } } } else { for w in set { if w.name == token.name { return .None } } }
+    if token.of.is_empty() || depth > 16 { return .None }
+    let from = parse_color(token.value)?
+    let to = from
+    for one in token.of {
+        for t in take.tokens { if t.name == one.name && take.follow(t, set, depth + 1) is .Some(w) { to = to.follow(w, one.mix) } }
+    }
+    if to == from { .None } else { .Some(Swap { name: token.name.clone(), from, to }) }
+}
+
+/// What a color becomes when all that is known about it is its value. The last swap wins.
+pub fn swapped(swaps: [Swap], c: Color) -> Color {
+    let out = c
+    for w in swaps {
+        if w.from.r == c.r && w.from.g == c.g && w.from.b == c.b { out = Color { r: w.to.r, g: w.to.g, b: w.to.b, a: ((c.a.to_u32() * w.to.a.to_u32() + 127) / 255).to_u8() } }
+    }
+    out
+}
+
+/// The style in another theme.
+pub fn Style.dyed(s: Style, swaps: [Swap]) -> Style {
+    let out = s.clone()
+    out.color = s.recolored(.Words, s.color, swaps)
+    out.fill = s.recolored(.Fill, s.fill, swaps)
+    out.ring_color = s.recolored(.Ring, s.ring_color, swaps)
+    if s.line_color is .Some(c) { out.line_color = .Some(s.recolored(.Line, c, swaps)) }
+    for i in 0..4u64 { out.border_color[i] = s.recolored(.Edge(i), s.border_color[i], swaps) }
+    for i in 0..s.shadows.len() { out.shadows[i].color = s.recolored(.Shadow(i), s.shadows[i].color, swaps) }
+    if s.gradient is .Some(g) {
+        let next = g.clone()
+        for i in 0..g.stops.len() { next.stops[i].color = s.recolored(.Stop(i), g.stops[i].color, swaps) }
+        out.gradient = .Some(move next)
+    }
+    out
+}
+
+/// A color as a stylesheet writes one, or the three bare numbers many put in a variable to wrap in
+/// `hsl()` or `rgb()` where it is used.
+pub fn theme_color(text: str) -> Option<Color> {
+    if parse_color(text) is .Some(c) { return .Some(c) }
+    let first = text.trim().byte(0)
+    if first < '0' || first > '9' { return .None }
+    parse_color(if text.split("%").len() == 3 { "hsl($text)" } else { "rgb($text)" })
+}
+
+/// The `--name: value;` lines of a stylesheet, by the selector they are under.
+priv fn declarations(css: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let selector = ""
+    let bare = ""
+    let at: u64 = 0
+    // Comments can hold braces and semicolons.
+    while (try css.find_from("/*", at)).ok() is .Some(open) {
+        bare.push(css[at..open])
+        at = (css.find_from("*/", open) ?? css.len()) + 2
+        if at >= css.len() { break }
+    }
+    if at < css.len() { bare.push(css[at..]) }
+    let from: u64 = 0
+    let b: [u8] = bare
+    for i in 0..b.len() {
+        if b[i] != '{' && b[i] != '}' && b[i] != ';' { continue }
+        let piece = bare[from..i].trim()
+        from = i + 1
+        if b[i] == '{' {
+            selector = piece
+            continue
+        }
+        let colon = piece.find(":") ?? 0
+        if piece.starts_with("--") && colon > 0 { out.push((selector.clone(), piece[..colon].trim(), piece[colon + 1..].trim())) }
+        if b[i] == '}' { selector = "" }
+    }
+    out
+}
+
+/// Every color variable a stylesheet sets, so that a theme can be the app's own file. `block` picks
+/// one selector, such as `.dark`, out of a file with several themes.
+pub fn read_theme(css: str, block: str) -> Vec<(str, Color)> {
+    let all = declarations(css)
+    let raw: Map<str, str> = Map.new()
+    for (_, name, value) in all { if !raw.contains(name) { raw.insert(name.clone(), value.clone()) } }
+    let mine = [(name.clone(), value.clone()) for (selector, name, value) in all if block.is_empty() || (for one in selector.split(",") { if one.trim() == block { break true } } else { false })]
+    for (name, value) in mine { raw.insert(name.clone(), value.clone()) }
+    let out: Vec<(str, Color)> = []
+    for (name, value) in mine {
+        // One variable may stand for another.
+        let real = value.clone()
+        for _ in 0..8u32 {
+            if !real.starts_with("var(--") || !real.ends_with(")") { break }
+            real = raw.lookup(split_top(real[4..real.len() - 1], ',')[0]) ?? break
+        }
+        if theme_color(real) is .Some(c) { out.push((name.clone(), c)) }
+    }
+    out
+}

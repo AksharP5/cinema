@@ -243,6 +243,9 @@ pub fn utf16_length(text: str) -> u64 {
 /// The name given to a node, if it has been seen.
 pub fn Naming.name_of(n: Naming, node: u64) -> Option<str> { n.names.lookup(node) }
 
+/// Knows what everything is called and remembers nothing else.
+pub fn Naming.names_only(n: Naming) -> Naming { Naming { names: n.names.clone() } }
+
 pub fn Naming.gap(mut n: Naming, mut take: Take, what: str) {
     if n.gap_set.insert(what.clone()) { take.gaps.push(what.clone()) }
 }

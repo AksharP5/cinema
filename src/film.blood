@@ -10,7 +10,8 @@ pub enum Command {
     View { pose: ViewChange, aim: str, over: f64 }
     Home { over: f64 }
     Lift { layer: str, by: f64, over: f64 }
-    Theme { name: str, value: Color, over: f64 }
+    /// `asked` is whether the film named the variable itself, so that it had better exist.
+    Theme { name: str, value: Color, over: f64, asked: bool }
     Text { layer: str, text: str, over: f64 }
     Names { on: bool }
     Pointer { on: bool }
@@ -59,19 +60,6 @@ priv fn switch_of(l: Line) -> bool fails { Fault } {
     let word = l.word(1, "`on` or `off`")?
     if word != "on" && word != "off" { fail l.error("`${l.words[0]}` takes `on` or `off`") }
     word == "on"
-}
-
-/// Every `--name: value;` in a CSS file, so a theme can be the app's own stylesheet.
-pub fn read_theme(css: str) -> Vec<(str, Color)> {
-    let out: Vec<(str, Color)> = []
-    for piece in css.replace("{", ";").replace("}", ";").split(";") {
-        let line = piece.trim()
-        if !line.starts_with("--") { continue }
-        let colon = line.find(":") ?? continue
-        let color = parse_color(line[colon + 1..].trim()) ?? continue
-        out.push((line[..colon].trim(), color))
-    }
-    out
 }
 
 /// Reads a film. `folder` is where its take and theme files are looked for.
@@ -126,12 +114,13 @@ pub fn read_film(text: str, folder: str) -> Film needs { std.sys.Fs } fails { Fa
                 let name = l.word(1, "a CSS variable and a color, or a .css file")?
                 if !name.starts_with("--") {
                     let css = std.sys.Fs.read_text(std.path.join(folder, name)) catch { _ => fail l.error("cannot read $name") }
-                    let found = read_theme(css)
-                    if found.is_empty() { fail l.error("$name sets no `--name: color;` variables") }
-                    for (one, value) in found { film.script.push((l.number, .Theme { name: one.clone(), value, over: wait })) }
+                    let block = if l.words.len() > 2 && l.words[2] != "over" { l.words[2].clone() } else { "" }
+                    let found = read_theme(css, block)
+                    if found.is_empty() { fail l.error("$name sets no `--name: color;` variables${if block.is_empty() { "" } else { " under `$block`" }}") }
+                    for (one, value) in found { film.script.push((l.number, .Theme { name: one.clone(), value, over: wait, asked: false })) }
                     continue
                 }
-                .Theme { name, value: color_of(l, 2)?, over: wait }
+                .Theme { name, value: theme_color(l.word(2, "a color")?) ?? fail l.error("`${l.words[2]}` is not a color"), over: wait, asked: true }
             }
             "text" => .Text { layer: l.word(1, "a layer")?, text: l.word(2, "the new text")?, over: wait }
             "names" => .Names(switch_of(l)?)
@@ -178,9 +167,6 @@ pub struct Shot {
     pub press: f32 = 0.0
 }
 
-@derive(Copy, Eq)
-pub struct Swap { pub from: Color, pub to: Color }
-
 @derive(Eq)
 pub struct Wording { pub layer: str, pub text: str }
 
@@ -196,8 +182,7 @@ priv fn glide(u: f64) -> f64 { motion.ease_at(.Bezier { x1: 0.5, y1: 0.0, x2: 0.
 priv fn Tween.value(w: Tween, t: f64) -> f64 { w.from + (w.to - w.from) * glide(progress(t, w.at, w.over)) }
 priv fn Tween.go(w: Tween, to: f64, at: f64, over: f64) -> Tween { Tween { from: w.value(at), to, at, over } }
 
-@derive(Copy)
-priv struct Tint { from: Color, before: Color, to: Color, at: f64, over: f64 }
+priv struct Tint { name: str, from: Color, before: Color, to: Color, at: f64, over: f64 }
 priv struct Said { layer: str, text: str, at: f64, over: f64 }
 priv struct Caption { text: str, from: f64, to: f64 }
 
@@ -326,12 +311,16 @@ pub fn Film.plan(film: Film, take: Take, styles: [Style]) -> Vec<Shot> fails { F
                 lifts.push((clock, layer.clone(), by * seat.scale, over))
                 end = std.f64.max(end, clock + over)
             }
-            .Theme { name, value, over } => {
-                let from: Option<Color> = for t in take.tokens { if t.name == name { break parse_color(t.value) } } else { .None }
-                let from = from ?? fail Fault { msg: "line $number: the page has no color variable called `$name`" }
+            .Theme { name, value, over, asked } => {
+                let known: Option<Color> = for t in take.tokens { if t.name == name { break parse_color(t.value) } } else { .None }
+                let .Some(from) = known else {
+                    if asked { fail Fault { msg: "line $number: the page has no color variable called `$name`" } }
+                    continue
+                }
+                // Where it is by now: something it is made from may already have changed.
                 let before = from
-                for t in tints { if t.from == from { before = blend(t.before, t.to, progress(clock, t.at, t.over)) } }
-                tints.push(Tint { from, before, to: value, at: clock, over })
+                for s in take.recast(tinted(tints, clock)) { if s.name == name { before = s.to } }
+                tints.push(Tint { name: name.clone(), from, before, to: value, at: clock, over })
                 end = std.f64.max(end, clock + over)
             }
             .Text { layer, text, over } => {
@@ -413,12 +402,7 @@ pub fn Film.plan(film: Film, take: Take, styles: [Style]) -> Vec<Shot> fails { F
             middle = -1.0
         }
 
-        for tint in tints {
-            if t < tint.at { break }
-            let to = blend(tint.before, tint.to, progress(t, tint.at, tint.over))
-            let known: Option<u64> = for i in 0..shot.swaps.len() { if shot.swaps[i].from == tint.from { break .Some(i) } } else { .None }
-            if known is .Some(i) { shot.swaps[i].to = to } else { shot.swaps.push(Swap { from: tint.from, to }) }
-        }
+        shot.swaps = take.recast(tinted(tints, t))
         for one in said {
             if t < one.at { break }
             let letters = utf16_length(one.text)
@@ -454,6 +438,18 @@ pub fn Film.plan(film: Film, take: Take, styles: [Style]) -> Vec<Shot> fails { F
             }
         }
         out.push(move shot)
+    }
+    out
+}
+
+/// What the film has made of each variable it names, at `t`.
+priv fn tinted(tints: [Tint], t: f64) -> Vec<Swap> {
+    let out: Vec<Swap> = []
+    for tint in tints {
+        if t < tint.at { break }
+        let to = blend(tint.before, tint.to, progress(t, tint.at, tint.over))
+        let known: Option<u64> = for i in 0..out.len() { if out[i].name == tint.name { break .Some(i) } } else { .None }
+        if known is .Some(i) { out[i].to = to } else { out.push(Swap { name: tint.name.clone(), from: tint.from, to }) }
     }
     out
 }

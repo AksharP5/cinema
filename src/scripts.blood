@@ -183,16 +183,42 @@ pub const PARTS: str = "() => new Promise(done => requestAnimationFrame(() => {
   done(JSON.stringify({ focused: !!on && on !== document.body, caret: on ? getComputedStyle(on).caretColor : '', rolled, fields: found.map(read), picks, pick, pickInk }))
 }))"
 
-/// The root's custom properties that hold colors, resolved by a canvas that never joins the page.
+/// The page's custom properties that hold colors, resolved by a canvas that never joins the page.
+/// Some hold only the three numbers, for the page to wrap in `hsl()` or `rgb()` where it uses them.
+/// First sets the variables it is given, after putting back what an earlier call set.
 pub const TOKENS: str = "() => {
+  const roots = [document.documentElement, document.body].filter(Boolean)
+  const was = globalThis.cinemaWas ||= []
+  for (const [on, name, value, priority] of was.splice(0).reverse()) value ? on.style.setProperty(name, value, priority) : on.style.removeProperty(name)
+  for (const [name, value] of @SET@) {
+    for (const on of roots) {
+      was.push([on, name, on.style.getPropertyValue(name), on.style.getPropertyPriority(name)])
+      on.style.setProperty(name, value, 'important')
+    }
+  }
   const pen = new OffscreenCanvas(1, 1).getContext('2d'), out = []
-  for (const [name, value] of document.documentElement.computedStyleMap()) {
+  const wraps = [['', /(?:)/], ['hsl', /^[-\\d.]+(deg)?[ ,]+[\\d.]+%[ ,]+[\\d.]+%$/], ['rgb', /^\\d+[ ,]+\\d+[ ,]+\\d+$/]]
+  for (const [name, value] of roots.at(-1).computedStyleMap()) {
+    if (!name.startsWith('--')) continue
     const v = String(value).trim()
-    if (!name.startsWith('--') || !CSS.supports('color', v)) continue
-    pen.fillStyle = v
-    out.push({ name, value: pen.fillStyle })
+    const wrap = wraps.find(([by, like]) => like.test(v) && CSS.supports('color', by ? by + '(' + v + ')' : v))
+    if (!wrap) continue
+    pen.fillStyle = wrap[0] ? wrap[0] + '(' + v + ')' : v
+    out.push({ name, value: pen.fillStyle, wrap: wrap[0] })
   }
   return JSON.stringify(out)
+}"
+
+/// Stops every transition, so that a changed color shows at once.
+pub const STILL: str = "() => {
+  const sheet = new CSSStyleSheet()
+  sheet.replaceSync('*, ::before, ::after { transition: none !important }')
+  const calm = root => {
+    root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet]
+    for (const e of root.querySelectorAll('*')) if (e.shadowRoot) calm(e.shadowRoot)
+  }
+  calm(document)
+  return ''
 }"
 
 /// Copies one element, in the state it is in, as markup that looks the same on an empty page.

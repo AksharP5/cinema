@@ -35,3 +35,16 @@ test "a border needs a style, and rotation is not upright" {
     assert parse_scale("matrix(0.94, 0, 0, 0.94, 0, 0)") is .Some(_)
     assert parse_scale("matrix(0.7, 0.7, -0.7, 0.7, 0, 0)") is .None
 }
+
+test "every way a browser writes a color is read" {
+    let cases: [(str, Color); 8] = [
+        ("hsl(222 47% 31%)", Color { r: 42, g: 64, b: 116, a: 255 }), ("hsla(0, 100%, 50%, 0.5)", Color { r: 255, a: 128 })
+        ("lab(54.2917 80.8125 69.8851)", Color { r: 255, g: 0, b: 0, a: 255 }), ("lch(46.2775% 67.99 134.38)", Color { r: 0, g: 128, b: 0, a: 255 })
+        ("color(display-p3 0.5 0.5 0.5)", Color { r: 128, g: 128, b: 128, a: 255 }), ("color(srgb-linear 0.2140 0 0 / 0.5)", Color { r: 127, a: 128 })
+        ("oklch(0.627955 0.257683 29.2339)", Color { r: 255, g: 0, b: 0, a: 255 }), ("rebeccapurple", Color { r: 102, g: 51, b: 153, a: 255 })
+    ]
+    for (text, want) in cases {
+        let c = parse_color(text) ?? Color {}
+        for (a, b) in [(c.r, want.r), (c.g, want.g), (c.b, want.b), (c.a, want.a)] { assert a.to_i32() - b.to_i32() <= 1 && b.to_i32() - a.to_i32() <= 1 }
+    }
+}

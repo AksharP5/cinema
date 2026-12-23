@@ -1,0 +1,51 @@
+namespace cinema
+
+priv fn hex(text: str) -> Color { parse_color(text) ?? Color {} }
+
+priv const APP_CSS: str = "/* :root { --paper: red; } */
+:root { --paper: #fff; --accent: #3060ff; --gap: 4px }
+.dark, [data-theme=dark] { --paper: #101318; --brand: hsl(120 100% 50%); --accent: var(--brand); --ink: 0 0% 100% }"
+
+test "a stylesheet with several themes gives up the one asked for" {
+    assert read_theme(APP_CSS, ":root") == [("--paper", hex("#fff")), ("--accent", hex("#3060ff"))]
+    assert read_theme(APP_CSS, ".dark") == [("--paper", hex("#101318")), ("--brand", hex("#0f0")), ("--accent", hex("#0f0")), ("--ink", hex("#fff"))]
+}
+
+priv fn painted(rule: Rule, tokens: [Token], set: [Swap]) -> Style {
+    let take = Take { width: 1, height: 1, tokens: tokens.to_vec(), sheets: [[rule.clone()]] }
+    take.styles()[0].dyed(take.recast(set.to_vec()))
+}
+
+test "colors that only look alike do not follow each other" {
+    let white = Swap { name: "--paper", from: hex("#fff"), to: hex("#101318") }
+    let v = "rgb(255, 255, 255)"
+    let tokens = [Token { name: "--paper", value: "#fff" }, Token { name: "--card", value: "#fff" }]
+    assert painted(Rule { p: "background-color", v: v.clone(), of: .Some([Source { name: "--paper" }]) }, tokens, [white.clone()]).fill == white.to
+    assert painted(Rule { p: "background-color", v: v.clone(), of: .Some([Source { name: "--card" }]) }, tokens, [white.clone()]).fill == white.from
+    assert painted(Rule { p: "background-color", v: v.clone(), of: .Some([]) }, tokens, [white.clone()]).fill == white.from
+    // A take from before sources were recorded, or one written by hand.
+    assert painted(Rule { p: "background-color", v }, tokens, [white.clone()]).fill == white.to
+}
+
+test "a variable made from another follows it unless it is set itself" {
+    let tokens = [Token { name: "--accent", value: "#000" }, Token { name: "--wash", value: "rgb(200, 200, 200)", of: [Source { name: "--accent", mix: [0.2, 0.2, 0.2] }] }]
+    let rule = Rule { p: "background-color", v: "rgba(200, 200, 200, 0.5)", of: .Some([Source { name: "--wash" }]) }
+    let accent = Swap { name: "--accent", from: hex("#000"), to: Color { r: 250, g: 0, b: 100, a: 255 } }
+    assert painted(rule, tokens, [accent.clone()]).fill == Color { r: 250, g: 200, b: 220, a: 128 }
+    assert painted(rule, tokens, [accent.clone(), Swap { name: "--wash", from: hex("#c8c8c8"), to: hex("#123456") }]).fill == Color { r: 18, g: 52, b: 86, a: 128 }
+}
+
+test "each stop of a gradient follows its own variable" {
+    let rule = Rule { p: "background-image", v: "linear-gradient(rgb(255, 0, 0), rgb(255, 0, 0))", of: .Some([Source { name: "--b", at: 1 }]) }
+    let style = painted(rule, [Token { name: "--b", value: "#f00" }], [Swap { name: "--b", from: hex("#f00"), to: hex("#00f") }])
+    assert style.gradient is .Some(after) && after.stops[0].color == hex("#f00") && after.stops[1].color == hex("#00f")
+}
+
+test "a color on its way between two variables belongs to both" {
+    let rests = [
+        Rest { color: hex("#000"), of: [Source { name: "--line" }] }
+        Rest { color: Color { r: 200, g: 100, b: 0, a: 255 }, of: [Source { name: "--accent" }] }
+    ]
+    assert midway(rests, Color { r: 50, g: 25, b: 0, a: 255 }) == .Some([Source { name: "--line", mix: [0.75, 0.75, 0.75] }, Source { name: "--accent", mix: [0.25, 0.25, 0.25] }])
+    assert midway(rests, Color { r: 50, g: 90, b: 0, a: 255 }) is .None
+}
