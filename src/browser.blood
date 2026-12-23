@@ -77,7 +77,7 @@ pub fn Browser.open(asked: str, width: u32, height: u32, hosts: [str]) -> Browse
     let child = std.sys.spawn_io(command, options) catch { e => fail Fault { msg: "cannot start $program: $e" } }
     let b = Browser { child: move child, profile, inbox: std.bytes.Bytes.new(), next: 0, session: "", kept: [] }
     errdefer Browser.close(move b)
-    try { b.prepare(width, height)? } catch { Fault { msg } => fail Fault { msg: "$program: $msg${last_words(profile)}" } }
+    try { b.prepare(width, height)? } catch { Fault { msg } => fail Fault { msg: "$program: $msg${last_words(b.profile)}" } }
     b
 }
 
