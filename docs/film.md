@@ -48,13 +48,16 @@ A named layer becomes a sheet of its own when you spread the page. A layer rests
 
 | | |
 |---|---|
-| `theme app.css [over MS]` | Set every `--name: color` found in a stylesheet |
+| `theme app.css [over MS]` | Set every `--name: color` in a stylesheet. If a name comes up twice, the last one counts |
+| `theme app.css .dark [over MS]` | Set only those under one selector |
 | `theme --accent #2f6bff [over MS]` | Set one variable |
 | `text LAYER "words" [over MS]` | Replace the first text in a layer. With `over`, it is typed |
 
-`theme` works by color. It finds what `--accent` was when you recorded and changes that color everywhere the page used it. If two variables had the same color, they change together, and the last line wins.
+`theme` changes what the page colored with a variable and nothing else, even if something nearby happened to be the same color. Colors mixed from a variable follow it too, through `color-mix()`, an opacity, or another variable. Values can be any CSS color, including `oklch()` and bare triples such as `222 47% 11%`.
 
-`text` puts the new words on one line. Nothing else moves to make room, because there is no browser left to lay the page out again.
+Native controls and detailed backgrounds are stored as pictures and keep their colors.
+
+`text` keeps the alignment of the words it replaces. A single line stays a single line. A paragraph wraps at its old width. Nothing else moves to make room, because there is no browser left to lay the page out again.
 
 ## Extras
 

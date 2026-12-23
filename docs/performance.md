@@ -4,10 +4,10 @@ These times are the best of five runs of `scripts/bench.sh` on an Intel Core i5-
 
 | | Time | |
 |---|---:|---|
-| Record 9.4 s of the tracker at 60 fps | 1.8 s | 5 times faster than it plays |
-| Record it with `--reference` | 10.3 s | 147 pictures taken by Chromium |
-| Render it flat, 1440x900 mp4 | 1.7 s | 568 frames, 326 per second |
-| Render the demo film, 1920x1080 mp4 | 9.9 s | 1440 frames, 145 per second |
+| Record 9.4 s of the tracker at 60 fps | 1.6 s | 6 times faster than it plays |
+| Record it with `--reference` | 10.1 s | 147 pictures taken by Chromium |
+| Render it flat, 1440x900 mp4 | 1.8 s | 568 frames, 320 per second |
+| Render the demo film, 1920x1080 mp4 | 9.9 s | 1440 frames, 146 per second |
 | One still, 1440x900 PNG | 23 ms | |
 
 The render times include reading the take, planning the film and encoding it with x264.
@@ -20,9 +20,9 @@ The first two rows show why Cinema records layers. Taking a picture of each diff
 
 | | Time |
 |---|---:|
-| `bench_flat`: 60 cards with shadows and rounded corners, 1440x900 | 2.8 ms |
-| `bench_apart`: the same cards lifted and turned in 3D | 29.7 ms |
-| `bench_fill`: one see-through rectangle over the whole window | 0.49 ms |
+| `bench_flat`: 60 cards with shadows and rounded corners, 1440x900 | 2.4 ms |
+| `bench_apart`: the same cards lifted and turned in 3D | 30.5 ms |
+| `bench_fill`: one see-through rectangle over the whole window | 0.50 ms |
 
 The 3D view costs more because every lifted card gets a second, wider shadow, and every shadow has to be bent into perspective.
 

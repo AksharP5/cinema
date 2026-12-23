@@ -18,7 +18,7 @@ A screen recorder saves pixels. Cinema saves what the page was made of on every 
 
 - **It looks like the real page.** On the demo, 0.05% of pixels differ visibly from Chromium's own. You can [measure your app](#check-a-replay) too.
 - **Text stays sharp at any angle.** Cinema draws letters from the font's outlines, in 3D as well as flat.
-- **It is fast.** Recording 9.4 seconds of the demo takes 1.8 seconds. Rendering its 24 second film at 1080p60 takes 10.
+- **It is fast.** Recording 9.4 seconds of the demo takes 1.6 seconds. Rendering its 24 second film at 1080p60 takes 10.
 - **It stays on your machine.** Each recording gets an empty browser with no profile and no internet.
 
 Cinema is written in [Blood](https://github.com/anomalyco/blood), including the font reader, the rasterizer and the camera. Chromium is needed only while recording. ffmpeg is needed only to write video.
@@ -42,7 +42,13 @@ That records the demo app and makes the film above.
 
 ## Record your own app
 
-Write down what should happen on the page. This is `checkout.steps`:
+Point Cinema at an HTML file or a local server:
+
+```sh
+cinema capture http://localhost:3000 -o checkout.take
+```
+
+That records the first second. To record more, write down what should happen on the page. This is `checkout.steps`:
 
 ```
 wait 500
@@ -53,7 +59,7 @@ click "button.buy"
 wait 800
 ```
 
-A target is a layer name or a CSS selector. Then point Cinema at an HTML file or a local server:
+A target is a layer name or a CSS selector.
 
 ```sh
 cinema capture http://localhost:3000 --steps checkout.steps -o checkout.take
@@ -89,7 +95,7 @@ home over 1200
 play end
 ```
 
-`view` turns the camera and lifts the layers apart. `home` puts everything back exactly where it was, and the app carries on. `theme` takes a CSS variable or a whole stylesheet.
+`view` turns the camera and lifts the layers apart. `home` puts everything back exactly where it was, and the app carries on. `theme` takes a CSS variable or a whole stylesheet, and changes exactly what the page colored with it, hover states and `color-mix()` included.
 
 ```sh
 cinema render checkout.film -o checkout.mp4
@@ -116,27 +122,35 @@ Here is the same check on pages nobody designed for Cinema. They are documentati
 
 | Page | Visibly different pixels |
 |---|---:|
-| polkit | 0.27% |
-| xz | 0.28% |
-| CMake | 0.33% |
-| neon | 0.36% |
-| OpenJPEG | 0.39% |
-| pyudev | 0.40% |
-| ImageMagick | 0.54% |
-| v4l-utils | 0.62% |
-| LibreOffice help | 2.23% |
+| xz | 0.18% |
+| polkit | 0.26% |
+| neon | 0.27% |
+| OpenJPEG | 0.29% |
+| CMake | 0.30% |
+| pyudev | 0.37% |
+| ImageMagick | 0.38% |
+| v4l-utils | 0.48% |
+| LibreOffice help | 0.60% |
 
-"Visibly" means a color channel is off by more than 24 out of 255. LibreOffice help is worst because its letters sit a fraction of a pixel away from Chromium's.
+"Visibly" means a color channel is off by more than 24 out of 255.
 
-Cinema doesn't draw everything a browser can. Canvas, video, embedded frames and rotated boxes are the big gaps, and `capture` prints the ones it met. Read [the limitations](docs/limitations.md) before you plan a film around a page.
+The [gallery example](examples/gallery/index.html) collects what is hard to draw again: turned boxes, frosted glass, native controls, a canvas, an embedded page, five scripts and emoji. Its replay differs from Chromium in 0.13% of pixels, and it comes apart like any other page.
+
+<img src="assets/gallery.webp" width="800" alt="The gallery page taken apart in 3D, with every card and its contents still in place.">
+
+Some things are still out of reach. `capture` prints a note about the ones it met, and [the limitations](docs/limitations.md) list the rest.
 
 ## Privacy
 
-Cinema never opens your browser profile, so there are no tabs, cookies or logins to record. It can reach only this machine unless you allow a host by name. It leaves out passwords, card fields, one-time codes and anything inside `data-private`, and it saves no HTML, scripts or network traffic.
+Cinema never opens your browser profile, so there are no tabs, cookies or logins to record. It can reach only this machine unless you allow a host by name. It leaves out passwords, even after the page reveals them, along with card fields, one-time codes and anything inside `data-private`. It saves no HTML, scripts or network traffic.
 
 A take does hold every other word the page showed. Read [what is in a take](docs/capture.md#what-is-in-a-take) before you share one.
 
 ## Use it with other tools
+
+`capture`, `layers`, `render` and `check` print JSON with `--json`. Cinema exits with `1` when something goes wrong, `2` when the command itself is wrong, and `3` when `check` goes over `--max`.
+
+If you work with a coding agent, give it [the Cinema skill](skills/cinema/SKILL.md). It explains how to record a page, direct it and check the result.
 
 `cinema export` writes the named layers of a take as [plain JSON](docs/interchange.md), with their places and text at each moment. Every command that shows a take reads the same JSON back, so other tools can feed Cinema too.
 
@@ -149,8 +163,8 @@ blood bench
 scripts/bench.sh
 ```
 
-If a page replays badly, open an issue with a small HTML file and the picture from `cinema check TAKE -o worst.png`.
+[AGENTS.md](AGENTS.md) explains how the code is laid out. If a page replays badly, open an issue with a small HTML file and the picture from `cinema check TAKE -o worst.png`.
 
 ## License
 
-[MIT](LICENSE). The example app uses the [Inter](https://github.com/rsms/inter) typeface under the [SIL Open Font License](examples/tracker/fonts/OFL.txt).
+[MIT](LICENSE). The examples use the [Inter](https://github.com/rsms/inter) typeface under the [SIL Open Font License](examples/tracker/fonts/OFL.txt).
