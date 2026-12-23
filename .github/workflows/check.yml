@@ -15,6 +15,8 @@ jobs:
     env:
       BLOOD_VERSION: 0.0.19
       BLOOD_CPU: generic
+      # The runner's Chromium is not allowed a sandbox. Its Chrome is.
+      CINEMA_BROWSER: google-chrome
     steps:
       - uses: actions/checkout@v5
       - name: Install Blood

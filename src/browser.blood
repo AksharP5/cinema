@@ -85,6 +85,8 @@ pub fn Browser.open(asked: str, width: u32, height: u32, hosts: [str]) -> Browse
 priv fn last_words(profile: str) -> str needs { std.sys.Fs } {
     let log = std.sys.Fs.read_text("$profile/log") ?? ""
     let lines: Vec<str> = [l.trim() for l in log.lines() if !l.trim().is_empty()]
+    // After a crash the reason comes first and a long stack trace buries it.
+    for l in lines { if l.contains(":FATAL:") { return "\n  $l" } }
     if lines.is_empty() { return "" }
     "\n  ${std.text.join([lines[i].clone() for i in lines.len().saturating_sub(4)..lines.len()], "\n  ")}"
 }
